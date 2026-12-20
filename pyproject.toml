@@ -1,0 +1,25 @@
+[project]
+name = "brakometer-visualiser"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "fitparse>=1.2.0",
+    "ipykernel>=7.4.0",
+    "ipywidgets>=8.1.9",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "plotly>=7.2.0",
+    "requests>=2.34.2",
+    "scipy>=1.18.1",
+    "streamlit>=1.68.0",
+]
+
+[project.scripts]
+brakometer-visualiser = "brakometer_visualiser:main"
+
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
