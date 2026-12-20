@@ -256,7 +256,7 @@ class Ride:
 
     def map(self, x: str = "time", xrange: tuple[float, float] | None = None, colour_by: str = "disc",
             disc_offset: float | None = None, amb_offset: float | None = None,
-            cmin: float | None = None, cmax: float | None = None, colorscale: str = "Turbo",
+            cmin: float | None = None, cmax: float | None = None, colorscale: str = "plasma",
             point_size: int = 6, height: int = 560, style: str = "open-street-map",
             basemap: bool = True, xy_units: str | None = None, show: bool = True) -> go.Figure:
         """Route map coloured by disc temperature (colour_by='disc'), ambient ('ambient'),
