@@ -21,7 +21,7 @@ from plotly.subplots import make_subplots
 
 from brakeheat import MATERIALS, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
-from ridetemp import DISC_COLOUR, SPEED_COLOUR, Ride
+from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride
 
 APP_DIR = Path(__file__).resolve().parent
 SAMPLE = APP_DIR / "sample_ride.fit"
@@ -35,6 +35,7 @@ class Settings:
     x: str = "time"
     speed: bool = True
     power: bool = True
+    elevation: bool = True
     power_avg: int = 1
     disc_offset: float = 0.0
     amb_offset: float = 0.0
@@ -305,6 +306,7 @@ class GarminSource(FitSource):
 
 # ====================================================================== braking energy
 Q_COLOUR = "#ff7f0e"
+ELEV_COLOUR = "#8c564b"
 RING_COLOUR = "#9467bd"
 FIT_COLOUR = "#111111"
 
@@ -327,15 +329,23 @@ class BrakeEnergySection:
         "n_spokes": D.n_spokes, "spoke_length_mm": D.spoke_length_mm, "spoke_width_mm": D.spoke_width_mm,
         "thickness_mm": D.thickness_mm, "sensor_mm": D.sensor_mm, "sensor_tau_s": D.sensor_tau_s,
         "h_still": D.cooling.h_still, "h_30": D.cooling.h_30, "exponent": D.cooling.exponent,
-        "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "sensor", "amb_const": 15.0,
+        "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "sensor", "amb_const": 15.0,   # amb_const: per ride
         "mass_kg": 85.0, "lag_target": 30.0, "lag_speed": 20.0, "threshold_W": 30.0,
     }
-    SMOOTHING = [1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1]
+    SMOOTHING = [1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0]
 
     def __init__(self, app: "RideTempApp"):
         self.app = app
         for k, v in self.DEFAULTS.items():
             st.session_state.setdefault(self.P + k, v)
+        # default constant ambient: the coolest spoke reading of this ride (set again for each new ride)
+        if st.session_state.get(self.P + "amb_ride") != app.ride.name:
+            st.session_state[self.P + "amb_ride"] = app.ride.name
+            st.session_state[self.P + "amb_const"] = self.ambient_default()
+
+    def ambient_default(self) -> float:
+        disc = self.app.ride.df["disc_raw"] + self.app.settings.disc_offset
+        return float(np.clip(round(disc.min(), 2), -30, 50)) if disc.notna().any() else 15.0
 
     # ------------------------------------------------------------------ state helpers
     def _get(self, k):
@@ -400,6 +410,7 @@ class BrakeEnergySection:
     def _reset(self):
         for k, v in self.DEFAULTS.items():
             st.session_state[self.P + k] = v
+        st.session_state[self.P + "amb_const"] = self.ambient_default()
         st.session_state.pop(self.P + "calib_msg", None)
 
     # ------------------------------------------------------------------ controls
@@ -415,7 +426,7 @@ class BrakeEnergySection:
                               help="Exposed area of the braking track, both faces, holes removed.")
             c[3].number_input("Spokes", 1, 12, step=1, key=P + "n_spokes")
             c[4].number_input("Spoke length (mm)", 5.0, 120.0, step=1.0, key=P + "spoke_length_mm",
-                              help="Braking track to hub carrier.")
+                              help="Braking track to hub; the hub end is held at ambient (heat sink).")
             c[5].number_input("Spoke width (mm)", 1.0, 30.0, step=0.5, key=P + "spoke_width_mm")
             c[6].number_input("Thickness (mm)", 0.5, 5.0, step=0.1, key=P + "thickness_mm")
 
@@ -451,7 +462,8 @@ class BrakeEnergySection:
             c[2].radio("Ambient", amb_opts, key=P + "amb_mode", horizontal=True,
                        format_func={"sensor": "Ambient sensor", "constant": "Constant"}.get)
             c[3].number_input("Constant ambient (°C)", -30.0, 50.0, step=0.5, key=P + "amb_const",
-                              disabled=self._get("amb_mode") == "sensor")
+                              disabled=self._get("amb_mode") == "sensor",
+                              help="Defaults to the coolest spoke reading of the ride.")
 
             c = st.columns([3, 2, 5])
             c[0].button("Calibrate on selected region", on_click=self._calibrate, type="primary", width="stretch",
@@ -472,10 +484,23 @@ class BrakeEnergySection:
             return d["timestamp"].iloc[0] + pd.to_timedelta(frame["t_s"], unit="s")
         return t_min
 
+    def _ride_series(self, frame: pd.DataFrame, col: str, smooth_s: int = 1) -> np.ndarray | None:
+        """A ride column (e.g. altitude, power) interpolated onto the result's 1 s grid."""
+        d = self.app.ride.df
+        s = d[col]
+        if s.notna().sum() < 2:
+            return None
+        if smooth_s > 1:
+            s = s.rolling(smooth_s, center=True, min_periods=1).mean()
+        ok = s.notna().to_numpy()
+        return np.interp(frame["t_s"].to_numpy(), (d["t_min"] * 60).to_numpy()[ok], s.to_numpy()[ok])
+
     def figure(self, f: pd.DataFrame) -> go.Figure:
+        s, r = self.app.settings, self.app.ride
         xv = self._xvals(f)
-        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.55, 0.45],
-                            specs=[[{}], [{"secondary_y": True}]])
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.05,
+                            row_heights=[0.44, 0.32, 0.24],
+                            specs=[[{}], [{"secondary_y": True}], [{"secondary_y": True}]])
         fig.add_trace(go.Scatter(x=xv, y=f["sensor_C"], name="Spoke sensor (measured)",
                                  line=dict(color=DISC_COLOUR, width=2)), row=1, col=1)
         fig.add_trace(go.Scatter(x=xv, y=f["fit_C"], name="Spoke sensor (model)",
@@ -486,16 +511,34 @@ class BrakeEnergySection:
                                  line=dict(color="#1f77b4", width=1), opacity=0.7), row=1, col=1)
         fig.add_trace(go.Scatter(x=xv, y=f["q_W"], name="Q_brake (W)", fill="tozeroy",
                                  line=dict(color=Q_COLOUR, width=1.2)), row=2, col=1)
+        power = self._ride_series(f, "power", s.power_avg) if (r.has_power and s.power) else None
+        if power is not None:
+            fig.add_trace(go.Scatter(x=xv, y=power, name="Rider power (W)",
+                                     line=dict(color=POWER_COLOUR, width=1), opacity=0.8), row=2, col=1)
         e = f["energy_kJ"] - f["energy_kJ"].iloc[0]
         fig.add_trace(go.Scatter(x=xv, y=e, name="Energy in region (kJ)",
                                  line=dict(color="#555555", width=1.5)), row=2, col=1, secondary_y=True)
-        fig.update_layout(height=620, template="plotly_white", hovermode="x unified",
-                          legend=dict(orientation="h", y=-0.12), margin=dict(l=60, r=60, t=20, b=40))
+        fig.add_trace(go.Scatter(x=xv, y=f["speed_ms"] * 3.6, name="Speed (km/h)",
+                                 line=dict(color=SPEED_COLOUR, width=1.3)), row=3, col=1)
+        elev = self._ride_series(f, "altitude")
+        if elev is not None:
+            fig.add_trace(go.Scatter(x=xv, y=elev, name="Elevation (m)", fill="tozeroy",
+                                     fillcolor="rgba(140, 86, 75, 0.12)", line=dict(color=ELEV_COLOUR, width=1)),
+                          row=3, col=1, secondary_y=True)
+        fig.update_layout(height=780, template="plotly_white", hovermode="x unified",
+                          legend=dict(orientation="h", y=-0.1), margin=dict(l=60, r=60, t=20, b=40))
         fig.update_yaxes(title_text="Temperature (°C)", row=1, col=1)
-        fig.update_yaxes(title_text="Q_brake (W)", rangemode="tozero", row=2, col=1)
+        fig.update_yaxes(title_text="Power (W)" if power is not None else "Q_brake (W)", rangemode="tozero",
+                         row=2, col=1)
         fig.update_yaxes(title_text="Energy (kJ)", rangemode="tozero", showgrid=False, row=2, col=1,
                          secondary_y=True)
-        fig.update_xaxes(title_text=AXES[self.app.settings.x], row=2, col=1)
+        fig.update_yaxes(title_text="Speed (km/h)", rangemode="tozero", row=3, col=1)
+        if elev is not None:
+            lo, hi = float(np.nanmin(elev)), float(np.nanmax(elev))
+            pad = max(0.1 * (hi - lo), 2.0)
+            fig.update_yaxes(title_text="Elevation (m)", range=[lo - pad, hi + pad], showgrid=False,
+                             row=3, col=1, secondary_y=True)
+        fig.update_xaxes(title_text=AXES[s.x], row=3, col=1)
         return fig
 
     def response_figure(self, model: DiscModel) -> go.Figure:
@@ -645,10 +688,13 @@ class RideTempApp:
         sb = st.sidebar
         sb.header("2 · Plot")
         s.x = sb.radio("X axis", list(AXES), format_func=lambda k: AXES[k], horizontal=True, key="x_axis")
-        c1, c2 = sb.columns(2)
+        c1, c2, c3 = sb.columns(3)
         s.speed = c1.checkbox("Speed", value=r.has_speed, disabled=not r.has_speed, key="show_speed")
         s.power = c2.checkbox("Power" if r.has_power else "Power (none)", value=r.has_power,
-                              disabled=not r.has_power, key="show_power")
+                              disabled=not r.has_power, key="show_power",
+                              help="From a power meter, when the ride has one. Shown on both charts.")
+        s.elevation = c3.checkbox("Elevation", value=r.has_altitude, disabled=not r.has_altitude,
+                                  key="show_elevation")
         s.power_avg = sb.slider("Power smoothing (s)", 1, 60, 1, key="power_avg", disabled=not r.has_power)
 
         sb.header("3 · Sensor offsets")
@@ -758,7 +804,7 @@ class RideTempApp:
         window = r.window(s.x, self.region.to_axis(s.x), s.disc_offset, s.amb_offset)
         fig = r.plot(x=s.x, xrange=self.region.to_axis(s.x), speed=s.speed, power=s.power,
                      disc_offset=s.disc_offset, amb_offset=s.amb_offset, power_smooth_s=s.power_avg,
-                     height=480, show=False)
+                     elevation=s.elevation, height=480, show=False)
         fig.update_layout(dragmode="select", selectdirection="h", title=None,
                           margin=dict(t=20))
         key = f"trace_{self.region.version}"

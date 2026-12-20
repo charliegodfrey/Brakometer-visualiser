@@ -32,6 +32,7 @@ DISC_COLOUR = "#d62728"
 AMB_COLOUR = "#1f77b4"
 SPEED_COLOUR = "#2ca02c"
 POWER_COLOUR = "#7f7f7f"
+ELEV_COLOUR = "#8c564b"
 
 
 # ---------------------------------------------------------------- loading
@@ -153,6 +154,10 @@ class Ride:
         return bool(self.df["speed"].notna().any())
 
     @property
+    def has_altitude(self) -> bool:
+        return bool(self.df["altitude"].notna().sum() > 1)
+
+    @property
     def has_gps(self) -> bool:
         return bool(self.df["lat"].notna().any())
 
@@ -189,8 +194,9 @@ class Ride:
     def plot(self, x: str = "time", xrange: tuple[float, float] | None = None, speed: bool = True,
              power: bool = True, disc: bool = True, ambient: bool = True,
              disc_offset: float | None = None, amb_offset: float | None = None,
-             power_smooth_s: int = 1, height: int = 520, show: bool = True) -> go.Figure:
-        """Temperatures vs time/distance, with optional speed and power on extra right-hand axes.
+             power_smooth_s: int = 1, elevation: bool = False, height: int = 520,
+             show: bool = True) -> go.Figure:
+        """Temperatures vs time/distance, with optional speed, power and elevation on extra right-hand axes.
         x: 'time' (elapsed min), 'distance' (km) or 'clock' (time of day).
         xrange: (start, end) in minutes or km. power_smooth_s: rolling average window."""
         w = self.window(x, xrange, disc_offset, amb_offset)
@@ -209,6 +215,8 @@ class Ride:
             if power_smooth_s > 1:
                 p = p.rolling(power_smooth_s, center=True, min_periods=1).mean()
             right_axes.append(("power", "Power (W)", p, POWER_COLOUR))
+        if elevation and self.has_altitude:
+            right_axes.append(("elevation", "Elevation (m)", w["altitude"], ELEV_COLOUR))
 
         layout = dict(
             height=height, hovermode="x unified", template="plotly_white",

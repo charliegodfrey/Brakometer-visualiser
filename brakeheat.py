@@ -9,8 +9,9 @@ Forward model (linear in temperature, θ = T − T_ambient)
 * **Braking ring** (lumped, the pads put the heat here):
       C_r dθ_r/dt = Q_brake(t) − h(v)·A_r·θ_r − (heat conducted into the spokes)
 * **Spokes**: n identical arms, 1-D heat equation with convective losses along their length
-  (a cooling fin), discretised with N finite volumes, insulated at the hub end:
-      ρ c ∂θ/∂t = k ∂²θ/∂x² − h(v)·(P/A_c)·θ ,        θ(0, t) coupled to the ring
+  (a cooling fin), discretised with N finite volumes:
+      ρ c ∂θ/∂t = k ∂²θ/∂x² − h(v)·(P/A_c)·θ ,        θ(0, t) coupled to the ring,
+  held at ambient at the hub end, θ(L, t) = 0 – the aluminium hub acts as a large heat sink.
 * **Sensor**: reads the spoke at distance x_s from the track, through its own first-order lag τ_s
   (thermal mass of the PT100 and glue).
 * **Cooling**: h(v) = h_still + (h_30 − h_still)·(v / 30 km/h)^n — forced convection grows with speed,
@@ -73,8 +74,8 @@ MATERIALS = {
 class Cooling:
     """Convective (+ linearised radiative) heat-transfer coefficient as a function of road speed.
     h(v) = h_still + (h_30 − h_still)·(v / 30 km/h)^exponent  [W/(m² K)]."""
-    h_still: float = 12.0       # stationary: natural convection + radiation
-    h_30: float = 60.0          # at 30 km/h
+    h_still: float = 40.0       # stationary: natural convection + radiation
+    h_30: float = 124.0         # at 30 km/h
     exponent: float = 0.7       # 0.5 laminar … 0.8 turbulent
 
     def h(self, v_ms) -> np.ndarray:
@@ -92,11 +93,11 @@ class DiscModel:
     ring_mass_g: float = 75.0          # braking track (heated part)
     ring_area_cm2: float = 110.0       # its exposed area, both faces, holes removed
     n_spokes: int = 6
-    spoke_length_mm: float = 40.0      # track → hub carrier
+    spoke_length_mm: float = 40.0      # track → hub (held at ambient there)
     spoke_width_mm: float = 7.0
     thickness_mm: float = 1.8
-    sensor_mm: float = 13.0            # sensor distance from the track along the spoke
-    sensor_tau_s: float = 4.0          # sensor's own time constant (0 = ideal)
+    sensor_mm: float = 12.0            # sensor distance from the track along the spoke
+    sensor_tau_s: float = 1.0          # sensor's own time constant (0 = ideal)
     n_nodes: int = 16                  # finite volumes along the spoke
 
     # ---------------------------------------------------------------- continuous-time pieces
@@ -119,17 +120,17 @@ class DiscModel:
         for i, gi in enumerate(g):
             K[i, i] += gi; K[i + 1, i + 1] += gi
             K[i, i + 1] -= gi; K[i + 1, i] -= gi
-        # spoke temperature at the sensor: linear interpolation between node centres (ring at x=0)
+        # hub end: fixed at ambient (θ = 0), half a cell from the last node centre
+        K[N, N] += self.n_spokes * m.k * Ac / (dx / 2)
+        # spoke temperature at the sensor: linear interpolation between node centres, with the ring
+        # at x = 0 and the hub boundary (θ = 0) at x = L
         xs = np.clip(self.sensor_mm / 1000, 0, L)
-        xc = np.concatenate([[0.0], (np.arange(N) + 0.5) * dx])
-        w = np.zeros(n)
-        j = int(np.clip(np.searchsorted(xc, xs) - 1, 0, n - 2))
-        if xs >= xc[-1]:
-            w[-1] = 1.0
-        else:
-            f = (xs - xc[j]) / (xc[j + 1] - xc[j])
-            w[j], w[j + 1] = 1 - f, f
-        return C, H, K, w
+        xc = np.concatenate([[0.0], (np.arange(N) + 0.5) * dx, [L]])
+        w = np.zeros(n + 1)
+        j = int(np.clip(np.searchsorted(xc, xs, side="right") - 1, 0, n - 1))
+        f = (xs - xc[j]) / (xc[j + 1] - xc[j])
+        w[j], w[j + 1] = 1 - f, f
+        return C, H, K, w[:n]                           # the boundary weight multiplies θ = 0
 
     @property
     def n_states(self) -> int:
@@ -238,7 +239,7 @@ class StepTable:
 # ====================================================================== inversion
 @dataclass(frozen=True)
 class InverseSettings:
-    smoothing: float = 1e-3        # λ relative to ‖G‖² (larger → smoother, slower Q)
+    smoothing: float = 0.1         # λ relative to ‖G‖² (larger → smoother, slower Q)
     window_s: int = 600            # moving-horizon window …
     keep_s: int = 400              # … of which the first keep_s seconds are kept
     ambient_smooth_s: int = 61     # rolling median on the ambient sensor
@@ -347,7 +348,7 @@ class BrakeHeatEstimator:
             a = a.rolling(s.ambient_smooth_s, center=True, min_periods=1).median().interpolate(limit_direction="both")
             amb = np.interp(grid, t_s, a.to_numpy())
         else:
-            amb = np.full(len(grid), float(np.nanpercentile(y, 2)))
+            amb = np.full(len(grid), float(np.nanmin(y)))     # coolest spoke reading
         return grid, v, ys, amb
 
     @staticmethod
@@ -457,7 +458,7 @@ class BrakeHeatEstimator:
         return BrakeHeatResult(frame, m, s, rms, m.lag_s(max(v_typ, 1.0)))
 
     # ---------------------------------------------------------------- self-calibration
-    CALIBRATABLE = {"h_still": (2.0, 40.0), "h_30": (15.0, 250.0), "sensor_mm": (1.0, None),
+    CALIBRATABLE = {"h_still": (2.0, 200.0), "h_30": (10.0, 500.0), "sensor_mm": (1.0, None),
                     "sensor_tau_s": (0.5, 30.0)}
 
     @staticmethod

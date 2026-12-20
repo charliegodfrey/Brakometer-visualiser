@@ -47,7 +47,8 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 
 ### `brakeheat` (energy into the disc from the lagging spoke sensor)
 * Forward model on θ = T − T_amb: lumped **braking ring** (gets Q) + n spokes as a **1-D heat equation /
-  fin** (finite volumes, insulated hub end) + **sensor first-order lag** τ_s. Cooling
+  fin** (finite volumes; hub end held at ambient – the aluminium hub is a heat sink) + **sensor
+  first-order lag** τ_s. Cooling
   `h(v) = h_still + (h_30 − h_still)(v/30 km/h)^n` on ring and spokes (h_still = natural convection + radiation).
 * Exact ZOH steps Φ(v), Γ(v) via `expm`, cached per 0.1 m/s (`StepTable`). 1 s grid.
 * Inverse: moving horizon (600 s windows, keep 400 s), y = y_free + G q, **NNLS** with first-difference
@@ -55,7 +56,9 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   descending (> 1 %), ±6 s – stops phantom heat while cruising.
 * `calibrate()` fits h_still, h_30, sensor_mm (Nelder–Mead on the fit RMS; needs `constrain`). Energy is very
   sensitive to h and sensor position (±30 % h → −25/+60 % energy) but not to ring mass; calibration recovers
-  them on synthetic data (energy within ~2 %). Defaults: 160 mm stainless rotor, sensor 13 mm → ~30 s lag.
+  them on synthetic data (energy within ~2 %). Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
+  h_still 40, h_30 124 W/m²K, smoothing λ 0.1 (→ peak lag ≈ 17 s at 20 km/h, 27 s stationary). Constant
+  ambient defaults to the ride's coolest disc reading.
 * `events()` compares disc energy with the drop in ½mv² + mgh to the lowest point in the event
   (`disc_share` ≈ 0.7 for a front disc on a hard stop). Peak powers are smeared ~5–10 s; energies are robust.
 * The repo's `sample_ride.fit` has an almost lag-free disc trace (calibration puts the sensor at ~1 mm).
