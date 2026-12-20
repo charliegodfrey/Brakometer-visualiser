@@ -52,11 +52,14 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   `h(v) = h_still + (h_30 − h_still)(v/30 km/h)^n` on ring and spokes (h_still = natural convection + radiation).
 * Exact ZOH steps Φ(v), Γ(v) via `expm`, cached per 0.1 m/s (`StepTable`). 1 s grid.
 * Inverse: moving horizon (600 s windows, keep 400 s), y = y_free + G q, **NNLS** with first-difference
-  smoothing (λ relative to ‖G‖²). `constrain=True` fixes q = 0 except while slowing (> 0.08 m/s²) or
-  descending (> 1 %), ±6 s – stops phantom heat while cruising.
-* `calibrate()` fits h_still, h_30, sensor_mm (Nelder–Mead on the fit RMS; needs `constrain`). Energy is very
-  sensitive to h and sensor position (±30 % h → −25/+60 % energy) but not to ring mass; calibration recovers
-  them on synthetic data (energy within ~2 %). Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
+  smoothing (λ relative to ‖G‖²). `constrain=True` fixes q = 0 while stationary (v < 0.3 m/s, ±1 s
+  margin) – a held brake at a standstill does no work.
+* `calibrate()` fits h_still, sensor_mm (Nelder–Mead on the fit RMS; needs `constrain`). Energy is very
+  sensitive to h and sensor position (±30 % h → −28/+63 % energy) but not to ring mass. With the
+  stationary-only constraint, **h_30 is not identifiable** (fitting it runs away to 300–500, energy ×3–6):
+  phantom heat while moving offsets fast cooling. With h_30 right, h_still + sensor calibration gives energy
+  within ~6 % on synthetic data (bias from λ = 0.1). The earlier slowing/descending constraint did allow h_30
+  to be fitted (energy within ~2 %). Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
   h_still 40, h_30 124 W/m²K, smoothing λ 0.1 (→ peak lag ≈ 17 s at 20 km/h, 27 s stationary). Constant
   ambient defaults to the ride's coolest disc reading.
 * `events()` compares disc energy with the drop in ½mv² + mgh to the lowest point in the event

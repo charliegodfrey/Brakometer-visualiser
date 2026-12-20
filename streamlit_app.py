@@ -387,7 +387,7 @@ class BrakeEnergySection:
         est = BrakeHeatEstimator(self.model(), self.inverse_settings())
         bar = st.progress(0.0, "Calibrating…")
         try:
-            model, hist = est.calibrate(*self._inputs((t0, t1)), max_evals=80,
+            model, hist = est.calibrate(*self._inputs((t0, t1)), params=("h_still", "sensor_mm"), max_evals=60,
                                         progress=lambda i, n, h: bar.progress(min(i / n, 1.0),
                                                                               f"Calibrating… fit {h['rms_K']:.3f} K"))
         except Exception as e:
@@ -397,13 +397,12 @@ class BrakeEnergySection:
             bar.empty()
         before = hist.iloc[0]
         best = hist.loc[hist["rms_K"].idxmin()]
-        for k in ("h_still", "h_30"):
-            st.session_state[self.P + k] = round(float(getattr(model.cooling, k)), 2)
+        st.session_state[self.P + "h_still"] = round(float(model.cooling.h_still), 2)
         st.session_state[self.P + "sensor_mm"] = round(float(model.sensor_mm), 2)
         st.session_state[self.P + "calib_msg"] = (
             "success",
-            f"Calibrated on {t0:.1f}–{t1:.1f} min: h_still {model.cooling.h_still:.1f}, "
-            f"h_30 {model.cooling.h_30:.1f} W/m²K, sensor {model.sensor_mm:.1f} mm. "
+            f"Calibrated on {t0:.1f}–{t1:.1f} min: h_still {model.cooling.h_still:.1f} W/m²K, "
+            f"sensor {model.sensor_mm:.1f} mm (h_30 kept at {model.cooling.h_30:.0f}). "
             f"Fit {before['rms_K']:.3f} → {best['rms_K']:.3f} K; region energy {before['energy_kJ']:.1f} → "
             f"{best['energy_kJ']:.1f} kJ.")
 
@@ -454,8 +453,9 @@ class BrakeEnergySection:
             c = st.columns([3, 2, 2, 2])
             c[0].select_slider("Smoothing λ", self.SMOOTHING, key=P + "smoothing", format_func=lambda v: f"{v:g}",
                                help="Larger → smoother Q_brake. Affects the shape of Q much more than its energy.")
-            c[1].checkbox("Heat only while slowing / descending", key=P + "constrain",
-                          help="Forbids phantom braking heat while cruising or stopped. Needed for calibration.")
+            c[1].checkbox("No heat while stationary", key=P + "constrain",
+                          help="Forces Q_brake = 0 when the speed is zero (below ~1 km/h). "
+                               "Needed for calibration.")
             amb_opts = ["sensor", "constant"] if r.df["amb_raw"].notna().any() else ["constant"]
             if self._get("amb_mode") not in amb_opts:
                 st.session_state[P + "amb_mode"] = "constant"
@@ -467,8 +467,10 @@ class BrakeEnergySection:
 
             c = st.columns([3, 2, 5])
             c[0].button("Calibrate on selected region", on_click=self._calibrate, type="primary", width="stretch",
-                        help="Fit h_still, h_30 and the sensor position so the model reproduces the measured "
-                             "trace in the selected region. Pick a stretch with a few clear stops and cooling.")
+                        help="Fit h_still and the sensor position so the model reproduces the measured trace "
+                             "in the selected region. Pick a stretch that includes stops of a minute or more. "
+                             "h_30 is kept as set: with heat allowed whenever the bike moves, the data can't "
+                             "separate faster cooling at speed from extra braking.")
             c[1].button("Reset model", on_click=self._reset, width="stretch")
             msg = st.session_state.get(P + "calib_msg")
             if msg:

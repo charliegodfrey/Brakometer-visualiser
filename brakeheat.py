@@ -244,12 +244,11 @@ class InverseSettings:
     keep_s: int = 400              # … of which the first keep_s seconds are kept
     ambient_smooth_s: int = 61     # rolling median on the ambient sensor
     max_gap_s: float = 15.0        # temperature gaps longer than this are not interpolated
-    # Physical constraint: heat can only enter while the bike slows down or descends. Without it, a
-    # model that cools too slowly "explains" the data with phantom braking while cruising.
+    # Physical constraint: no braking heat while stationary (a held brake at a standstill does no
+    # work). Without it, a model that cools too slowly "explains" stops with phantom heating.
     constrain: bool = True
-    decel_ms2: float = 0.08        # slowing down faster than this (5 s smoothed) → may be braking
-    descent: float = 0.01          # descending steeper than this grade → may be braking
-    pad_s: int = 6                 # widen each may-brake period by this much either side
+    v_stop_ms: float = 0.3         # slower than this (≈1 km/h, GPS noise) counts as stationary
+    pad_s: int = 1                 # keep heat allowed this long into / out of each stop
 
 
 @dataclass
@@ -392,14 +391,10 @@ class BrakeHeatEstimator:
         q[free], _ = nnls(A, b, maxiter=50 * nf)
         return q
 
-    def may_brake(self, v, altitude=None) -> np.ndarray:
-        """True on the 1 s grid where braking is physically possible: slowing down, or descending."""
+    def may_brake(self, v) -> np.ndarray:
+        """True on the 1 s grid where braking heat is allowed: whenever the bike is moving."""
         s = self.settings
-        vs = pd.Series(v).rolling(5, center=True, min_periods=1).mean().to_numpy()
-        ok = np.gradient(vs) < -s.decel_ms2
-        if altitude is not None and np.isfinite(altitude).any():
-            hs = pd.Series(altitude).rolling(11, center=True, min_periods=1).mean().to_numpy()
-            ok |= (np.gradient(hs) < -s.descent * vs) & (vs > 1.0)
+        ok = np.nan_to_num(np.asarray(v, float)) > s.v_stop_ms
         if s.pad_s > 0:
             ok = pd.Series(ok).rolling(2 * s.pad_s + 1, center=True, min_periods=1).max().to_numpy() > 0
         return ok
@@ -407,8 +402,7 @@ class BrakeHeatEstimator:
     # ---------------------------------------------------------------- whole ride
     def estimate(self, t_s, speed_ms, sensor_C, ambient_C=None, altitude_m=None) -> BrakeHeatResult:
         """t_s: sample times (s), speed_ms (m/s), sensor_C (°C, NaN where missing), ambient_C (°C array,
-        scalar or None). altitude_m (optional) is used for the may-brake constraint (descents) and
-        resampled into frame['altitude_m'] for events()."""
+        scalar or None). altitude_m (optional) is resampled into frame['altitude_m'] for events()."""
         s, m = self.settings, self.model
         grid, v, ymeas, amb = self._grid(t_s, speed_ms, sensor_C, ambient_C)
         y = ymeas - amb                                   # sensor rise above ambient
@@ -417,7 +411,7 @@ class BrakeHeatEstimator:
         if altitude_m is not None and np.isfinite(np.asarray(altitude_m, float)).sum() > 1:
             a = pd.Series(np.asarray(altitude_m, float)).interpolate(limit_direction="both").to_numpy()
             alt = np.interp(grid, np.asarray(t_s, float), a)
-        allowed = self.may_brake(v, alt) if s.constrain else np.ones(n_t, bool)
+        allowed = self.may_brake(v) if s.constrain else np.ones(n_t, bool)
         table = StepTable(m, 1.0)
         idx = table.index(v)                              # step k uses the speed at k
         c = m.output
@@ -472,11 +466,13 @@ class BrakeHeatEstimator:
         return getattr(model.cooling, name) if name in ("h_still", "h_30", "exponent") else getattr(model, name)
 
     def calibrate(self, t_s, speed_ms, sensor_C, ambient_C=None, altitude_m=None,
-                  params=("h_still", "h_30", "sensor_mm"), max_evals: int = 120,
+                  params=("h_still", "sensor_mm"), max_evals: int = 120,
                   progress=None) -> tuple[DiscModel, pd.DataFrame]:
         """Fit cooling and sensor parameters so the model, driven by the recovered Q, reproduces the
-        measured sensor trace. Works because the may-brake constraint forbids phantom heat while
-        cruising: the cooling curves between stops must be explained by h(v) and the spoke alone.
+        measured sensor trace. The constraint forbids heat while stationary, so cooling during stops
+        must be explained by h_still and the spoke alone; while moving, a model that cools too slowly
+        can hide behind phantom heat, so h_30 is NOT identifiable this way (fitting it runs away to
+        large values) and is left out by default. Include stops of a minute or more in the region.
         Use a stretch with several clear stops and cooling periods. Returns (model, history)."""
         from scipy.optimize import minimize
         if not self.settings.constrain:
