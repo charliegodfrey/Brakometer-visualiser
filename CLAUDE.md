@@ -1,0 +1,141 @@
+# CLAUDE.md – Brakeometer / ride temperature project
+
+Background for Claude Code. The project measures **brake-disc temperature on a bicycle**, records it on
+a **Garmin Edge 530**, and analyses it in Python. The long-term goals are estimating braking energy,
+using it to measure **CdA and Crr** more accurately (Chung / virtual-elevation method with braking
+included), and optimising braking on a loop. A journal paper is planned (likely *Sports Engineering*).
+
+The owner works on **Windows + PowerShell**, writes British English (colour, metres), and prefers
+**object-oriented** Python and **Plotly** for interactive plots.
+
+## System overview
+
+```
+PT100 / TMP007 ──► ESP32 ──BLE notify 1 Hz──► Connect IQ data field (Edge 530) ──► FIT file
+                                                                                    │
+     Garmin Connect ◄── sync ◄──────────────────────────────────────────────────────┘
+          │ Personal API (or manual "Export Original")
+          ▼
+   Python: ridetemp (explore temps) · brakeometer (energy balance, CdA/Crr)
+```
+
+## This repository (`ridetemp`)
+
+| File | What it is |
+|---|---|
+| `ridetemp.py` | `Ride` class: load a FIT file (path **or bytes**), select a region, plot, map, summarise, export |
+| `brakeheat.py` | Inverse heat model: `DiscModel`, `Cooling`, `BrakeHeatEstimator` → Q_brake(t) into the disc |
+| `streamlit_app.py` | Streamlit app built on `Ride` (+ `BrakeEnergySection` using `brakeheat`) |
+| `garmin_api.py` | `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file |
+| `ride_temperatures.ipynb` | Jupyter version (`ride.explore()` with ipywidgets) |
+| `sample_ride.fit` | **Synthetic** ride (known physics, no personal data) for testing |
+| `requirements.txt`, `README.md` | |
+
+Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often isn't on PATH here).
+
+### `ridetemp.Ride`
+* `Ride.from_fit(path_or_bytes, disc="ext_temp", ambient="int_temp", name=None)`
+* `df` columns: `timestamp`, `t_min` (elapsed min), `dist_km`, `speed_kmh`, `power`, `lat`, `lon`,
+  `altitude`, `disc_raw`, `amb_raw` (°C before offsets), plus every FIT/developer field.
+  Temperatures are blanked where `sensor_ok == 0`.
+* `window(x, xrange, disc_offset, amb_offset)` adds `disc_C`, `amb_C`. `x` is `"time"` (min),
+  `"distance"` (km) or `"clock"` (xrange still in minutes).
+* `plot(...)` – temps on the left axis, speed/power on extra right axes. `map(...)` – route coloured by
+  disc / ambient / rise / speed / power; `basemap=False` draws metres/km **east/north of the start**
+  (`local_xy`, equirectangular). `map_frame(...)` returns exactly the marker rows (marker *i* = row *i*),
+  which the app relies on for map selections.
+
+### `brakeheat` (energy into the disc from the lagging spoke sensor)
+* Forward model on θ = T − T_amb: lumped **braking ring** (gets Q) + n spokes as a **1-D heat equation /
+  fin** (finite volumes, insulated hub end) + **sensor first-order lag** τ_s. Cooling
+  `h(v) = h_still + (h_30 − h_still)(v/30 km/h)^n` on ring and spokes (h_still = natural convection + radiation).
+* Exact ZOH steps Φ(v), Γ(v) via `expm`, cached per 0.1 m/s (`StepTable`). 1 s grid.
+* Inverse: moving horizon (600 s windows, keep 400 s), y = y_free + G q, **NNLS** with first-difference
+  smoothing (λ relative to ‖G‖²). `constrain=True` fixes q = 0 except while slowing (> 0.08 m/s²) or
+  descending (> 1 %), ±6 s – stops phantom heat while cruising.
+* `calibrate()` fits h_still, h_30, sensor_mm (Nelder–Mead on the fit RMS; needs `constrain`). Energy is very
+  sensitive to h and sensor position (±30 % h → −25/+60 % energy) but not to ring mass; calibration recovers
+  them on synthetic data (energy within ~2 %). Defaults: 160 mm stainless rotor, sensor 13 mm → ~30 s lag.
+* `events()` compares disc energy with the drop in ½mv² + mgh to the lowest point in the event
+  (`disc_share` ≈ 0.7 for a front disc on a hard stop). Peak powers are smeared ~5–10 s; energies are robust.
+* The repo's `sample_ride.fit` has an almost lag-free disc trace (calibration puts the sensor at ~1 mm).
+
+### `streamlit_app.py` structure
+* `Settings` (dataclass) – sidebar values.
+* `Region` – selected range stored **canonically in elapsed minutes**, with zoom history and a
+  `version` counter in `st.session_state`. `to_axis`/`from_axis` convert to the plotted axis.
+  `nudge(edge, ±1)` moves the start/end by one recorded sample (not added to history).
+* `FitSource` with `UploadSource`, `GarminSource`, `SampleSource` – `render()` returns `(bytes, name)` or None.
+  `GarminSource` keeps the API client, activity table, selection and downloaded files in session state
+  (key and token in memory only – never written to disk).
+* `BrakeEnergySection` – model widgets (`bh_*` session keys, changed only in callbacks: *Place sensor for
+  this lag*, *Calibrate on selected region*, *Reset*), inversion on the whole ride via cached
+  `_estimate_brake_heat`, region slice for plots/metrics/events.
+* `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
+
+Streamlit gotchas used deliberately:
+* Change widget values only in **callbacks** (`on_click`, `on_change`, `on_select`); setting a widget's
+  state after it's created raises an error.
+* Chart and slider keys include `region.version`, so a zoom gives fresh widgets and clears old selections.
+* `point_index` in a plot selection indexes the rows **as plotted** – compute the window the same way
+  the plot does (`ride.window(s.x, region.to_axis(s.x), …)`).
+* Map tiles (OpenStreetMap / MapLibre) need internet and WebGL; the tile-free map works anywhere.
+
+## Garmin Connect Personal API (official, launched Oct 2026)
+* Key: Garmin Connect web → Settings → Personal API token (30 d – 1 yr). Read from env
+  `GARMIN_API_KEY` or `~/.garmin_personal_api_key`. **Never commit it.**
+* Token: `POST https://personal.connectapi.garmin.com/personalapitoken-service/personal-api/personal-api-key/token`
+  with `Authorization: ApiKey <key>` and **`Accept: */*`** – asking for `application/json` gives **HTTP 406**.
+  The response is the **bare JWT text** (not JSON); expiry from its `exp` claim (≈24 h, no refresh tokens).
+* Data calls: `Authorization: Bearer <token>`.
+  * `GET /activitylist-service/activities/search/activities?start=&limit=`
+  * `GET /download-service/files/activity/{id}` → **ZIP** containing the original FIT file.
+* Known Garmin issue: token endpoint sometimes returns HTTP 500 from cloud hosts; usually temporary.
+* Unofficial login libraries (garth, python-garminconnect) broke in March 2026 – don't use them.
+
+## Data format (shared by firmware, Connect IQ and Python)
+* BLE service `ec350001-efa2-4e6e-801f-3b967c9de247`, characteristic `ec350002-efa2-4e6e-801f-3b967c9de247` (notify).
+* Payload 4 bytes, little-endian, 1 Hz: `int16 ext ×100`, `int16 int ×100`; `0x7FFF` = invalid.
+* FIT developer fields in every `record` message (same message as GPS):
+  `0 ext_temp` (float °C), `1 int_temp` (float °C), `2 sensor_ok` (uint8; 0 = no packet for > 5 s).
+* With the MAX31865 build: RTD 1 = **front disc** → `ext_temp`, RTD 2 = **ambient air** → `int_temp`.
+
+## Hardware & firmware (ESP32, Arduino, NimBLE-Arduino)
+* **TMP007** (IR): I2C SDA 21, SCL 22, addr 0x40, `TMP007_CFG_4SAMPLE` (~1 s). Object temp → `ext_temp`, die → `int_temp`.
+* **2 × MAX31865 + PT100** (Adafruit lib): shared SPI CLK 18, SDO 19 (MISO), SDI 23 (MOSI);
+  CS 5 (RTD 1) and CS 4 (RTD 2) – the owner's board may lack GPIO 5, so check `CS_RTD1` in the sketch.
+  `RREF 430.0`, `RNOMINAL 100.0`, `RTD_WIRES` must match the board's solder jumpers (library treats 2- and
+  4-wire identically; only the 3-wire config bit changes). 50 Hz filter on. Faults → sent as invalid.
+* Advertising: flags + 128-bit service UUID + short name **"BleSens"** all in the **main advert**
+  (30 bytes). The Edge scans passively and never sees scan-response data.
+* The disc sensor sits on a **rotor arm (spoke)**, not the braking track → lag and attenuation.
+
+## Connect IQ data field (Monkey C, Edge 530)
+* `BleSensorApp.mc`, `BleSensorView.mc` (SimpleDataField, FitContributor), `SensorBle.mc` (BLE).
+* Manifest permissions `BluetoothLowEnergy`, `FitContributor`; `minApiLevel` 3.1.0; product `edge530`;
+  `resources/drawables` must define `LauncherIcon`.
+* Gotchas found on the device: `ByteArray.decodeNumber(format, {:offset, :endianness})` (2 args);
+  `onProfileRegister` may never fire → start scanning after 3 s anyway; Edge 530 BLE can stall until
+  the device is power-cycled; set Data Recording to **1 s**.
+* Sideloaded apps' fields are **in the FIT file** but not charted in Garmin Connect (needs a store/beta upload).
+* Debug log: `Garmin\Apps\LOGS\<APPNAME>.TXT` (create the empty file); crashes in `CIQ_LOG.YML`.
+
+## Brakeometer analysis (separate Streamlit app/package, may live in another folder)
+* Energy balance each second: rider·η = m_eff·v·dv/dt + m·g·dh/dt + ½ρCdA·v_air|v_air|·v + Crr·m·g·v + P_brake.
+  Wind from Open-Meteo (10 m wind × wind factor, projected on GPS heading); ρ from ambient temp, RH, pressure.
+* **Two-node disc model** (ring + sensor on arm): `C_r dθr/dt = f·P − G(θr−θs) − h_r(v)θr`,
+  `C_s dθs/dt = G(θr−θs) − h_s(v)θs`. Calibration ride (stops from 20/30/40 km/h + cooling) fits
+  f, G, C_s, h_r by matching the measured sensor trace (exact 2×2 matrix-exponential steps); on rides the
+  model is inverted with Savitzky–Golay derivatives. G, C_s and h_s trade off – judge by energy agreement.
+* Virtual elevation with braking: VE = h₀ + A − CdA·B − Crr·C − (1/f)·D is linear → least squares.
+  Calibration and CdA/Crr fits are iterated. Synthetic tests recover CdA/Crr within ~2 %.
+
+## Testing
+* Use `sample_ride.fit` (synthetic) – never test with or commit real rides (they contain home location).
+* Streamlit: `streamlit.testing.v1.AppTest` for headless runs; mock `requests.Session` for the Garmin API.
+* Notebook: `jupyter nbconvert --to notebook --execute`.
+
+## Don't
+* Commit API keys, tokens, real `.fit`/`.csv` files, or `.venv/` (see `.gitignore`).
+* Use `use_container_width` (deprecated) – use `width="stretch"`.
+* Change the BLE payload or FIT field IDs without updating firmware, Connect IQ app and Python together.

@@ -3,6 +3,8 @@
 * `ridetemp.py` – the `Ride` class: load a FIT file, select a region, plot, map, export
 * `streamlit_app.py` – web app built on `ridetemp` (classes `RideTempApp`, `Region`, `Settings`, and the
   ride sources `UploadSource`, `GarminSource`, `SampleSource`)
+* `brakeheat.py` – braking energy into the disc: inverts the heat equation along the spoke (the sensor
+  lags the braking track by ~30 s) with speed-dependent cooling to recover Q_brake(t)
 * `garmin_api.py` – `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file
 * `ride_temperatures.ipynb` – the same in Jupyter (`ride.explore()`)
 * `sample_ride.fit` – synthetic ride to try it on
@@ -28,3 +30,19 @@ The key and token are kept only in your browser session, never written to disk b
 Filter the activity table by name, type (cycling types are pre-selected), date range and distance, then
 click a row to load it. **Load more** fetches older activities. Downloaded files are kept for the session,
 so switching back to a ride is instant.
+
+## Braking energy (inverse heat model)
+
+The **🔥 Braking energy into the disc** section (sidebar → *5 · Braking energy*) estimates the heat put
+into the disc, Q_brake(t), from speed and the spoke temperature. The rotor is modelled as a braking ring
+plus spokes (1-D heat equation with convective cooling that rises with speed, and natural convection
+when stopped), and the sensor's lag is included. The model is inverted with non-negative, smoothed least
+squares; braking heat is only allowed while the bike slows down or descends.
+
+1. Set the rotor geometry in *Disc, sensor & cooling model* (defaults: 160 mm stainless, 6 arms).
+2. Either set the sensor position directly or use **Place sensor for this lag** (~30 s).
+3. Select a stretch with a few clear stops and cooling in between, then press **Calibrate on selected
+   region** – this fits the cooling coefficients and sensor position to your data. The total energy depends
+   strongly on these, so calibrating matters more than the exact geometry.
+4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
+   a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.

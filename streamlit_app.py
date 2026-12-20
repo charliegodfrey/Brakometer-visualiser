@@ -15,10 +15,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
+from brakeheat import MATERIALS, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
-from ridetemp import Ride
+from ridetemp import DISC_COLOUR, SPEED_COLOUR, Ride
 
 APP_DIR = Path(__file__).resolve().parent
 SAMPLE = APP_DIR / "sample_ride.fit"
@@ -41,6 +44,7 @@ class Settings:
     fix_scale: bool = False
     cmin: float | None = None
     cmax: float | None = None
+    brake: bool = True
 
 
 # ====================================================================== region / zoom state
@@ -299,6 +303,298 @@ class GarminSource(FitSource):
         return "Pick an activity in the table to load it."
 
 
+# ====================================================================== braking energy
+Q_COLOUR = "#ff7f0e"
+RING_COLOUR = "#9467bd"
+FIT_COLOUR = "#111111"
+
+
+@st.cache_data(show_spinner="Solving the inverse heat problem…", max_entries=8)
+def _estimate_brake_heat(t_s: np.ndarray, v_ms: np.ndarray, disc_C: np.ndarray, amb, alt,
+                         model: DiscModel, inv: InverseSettings) -> BrakeHeatResult:
+    return BrakeHeatEstimator(model, inv).estimate(t_s, v_ms, disc_C, amb, alt)
+
+
+class BrakeEnergySection:
+    """Energy into the disc from the inverse heat model (brakeheat.py): model settings, the
+    recovered Q_brake(t), braking events and a check of the model's lag.
+    The inversion runs on the whole ride (cached), so zooming only re-slices the result."""
+
+    P = "bh_"                                     # session-state key prefix
+    D = DiscModel()
+    DEFAULTS = {
+        "material": "stainless", "ring_mass_g": D.ring_mass_g, "ring_area_cm2": D.ring_area_cm2,
+        "n_spokes": D.n_spokes, "spoke_length_mm": D.spoke_length_mm, "spoke_width_mm": D.spoke_width_mm,
+        "thickness_mm": D.thickness_mm, "sensor_mm": D.sensor_mm, "sensor_tau_s": D.sensor_tau_s,
+        "h_still": D.cooling.h_still, "h_30": D.cooling.h_30, "exponent": D.cooling.exponent,
+        "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "sensor", "amb_const": 15.0,
+        "mass_kg": 85.0, "lag_target": 30.0, "lag_speed": 20.0, "threshold_W": 30.0,
+    }
+    SMOOTHING = [1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1]
+
+    def __init__(self, app: "RideTempApp"):
+        self.app = app
+        for k, v in self.DEFAULTS.items():
+            st.session_state.setdefault(self.P + k, v)
+
+    # ------------------------------------------------------------------ state helpers
+    def _get(self, k):
+        return st.session_state[self.P + k]
+
+    def model(self) -> DiscModel:
+        g = self._get
+        return DiscModel(
+            material=MATERIALS[g("material")],
+            cooling=Cooling(h_still=float(g("h_still")), h_30=float(g("h_30")), exponent=float(g("exponent"))),
+            ring_mass_g=float(g("ring_mass_g")), ring_area_cm2=float(g("ring_area_cm2")),
+            n_spokes=int(g("n_spokes")), spoke_length_mm=float(g("spoke_length_mm")),
+            spoke_width_mm=float(g("spoke_width_mm")), thickness_mm=float(g("thickness_mm")),
+            sensor_mm=float(min(g("sensor_mm"), g("spoke_length_mm"))), sensor_tau_s=float(g("sensor_tau_s")))
+
+    def inverse_settings(self) -> InverseSettings:
+        return InverseSettings(smoothing=float(self._get("smoothing")), constrain=bool(self._get("constrain")))
+
+    def _inputs(self, t_range_min=None):
+        """(t_s, v, disc, ambient, altitude) for the whole ride, or one region, with offsets applied."""
+        s, r = self.app.settings, self.app.ride
+        w = r.window("time", t_range_min, s.disc_offset, s.amb_offset)
+        amb = (w["amb_C"].to_numpy() if self._get("amb_mode") == "sensor" and w["amb_C"].notna().any()
+               else float(self._get("amb_const")))
+        alt = w["altitude"].to_numpy() if w["altitude"].notna().sum() > 1 else None
+        return ((w["t_min"] * 60).to_numpy(), w["speed"].fillna(0).to_numpy(), w["disc_C"].to_numpy(), amb, alt)
+
+    # ------------------------------------------------------------------ callbacks
+    def _set_lag(self):
+        m = self.model().with_lag(float(self._get("lag_target")), float(self._get("lag_speed")))
+        st.session_state[self.P + "sensor_mm"] = float(m.sensor_mm)
+
+    def _calibrate(self):
+        t0, t1 = self.app.region.t_range
+        if t1 - t0 < 5:
+            st.session_state[self.P + "calib_msg"] = ("warning", "Select at least 5 minutes with clear stops "
+                                                                 "and cooling periods to calibrate.")
+            return
+        est = BrakeHeatEstimator(self.model(), self.inverse_settings())
+        bar = st.progress(0.0, "Calibrating…")
+        try:
+            model, hist = est.calibrate(*self._inputs((t0, t1)), max_evals=80,
+                                        progress=lambda i, n, h: bar.progress(min(i / n, 1.0),
+                                                                              f"Calibrating… fit {h['rms_K']:.3f} K"))
+        except Exception as e:
+            st.session_state[self.P + "calib_msg"] = ("error", f"Calibration failed: {e}")
+            return
+        finally:
+            bar.empty()
+        before = hist.iloc[0]
+        best = hist.loc[hist["rms_K"].idxmin()]
+        for k in ("h_still", "h_30"):
+            st.session_state[self.P + k] = round(float(getattr(model.cooling, k)), 2)
+        st.session_state[self.P + "sensor_mm"] = round(float(model.sensor_mm), 2)
+        st.session_state[self.P + "calib_msg"] = (
+            "success",
+            f"Calibrated on {t0:.1f}–{t1:.1f} min: h_still {model.cooling.h_still:.1f}, "
+            f"h_30 {model.cooling.h_30:.1f} W/m²K, sensor {model.sensor_mm:.1f} mm. "
+            f"Fit {before['rms_K']:.3f} → {best['rms_K']:.3f} K; region energy {before['energy_kJ']:.1f} → "
+            f"{best['energy_kJ']:.1f} kJ.")
+
+    def _reset(self):
+        for k, v in self.DEFAULTS.items():
+            st.session_state[self.P + k] = v
+        st.session_state.pop(self.P + "calib_msg", None)
+
+    # ------------------------------------------------------------------ controls
+    def controls(self):
+        P, r = self.P, self.app.ride
+        with st.expander("Disc, sensor & cooling model", expanded=False):
+            st.markdown("**Rotor** – braking ring (lumped) + spokes (1-D heat equation)")
+            c = st.columns(7)
+            c[0].selectbox("Material", list(MATERIALS), format_func=lambda k: MATERIALS[k].name, key=P + "material")
+            c[1].number_input("Ring mass (g)", 10.0, 500.0, step=5.0, key=P + "ring_mass_g",
+                              help="Mass of the braking track (the part the pads heat).")
+            c[2].number_input("Ring area (cm²)", 10.0, 600.0, step=5.0, key=P + "ring_area_cm2",
+                              help="Exposed area of the braking track, both faces, holes removed.")
+            c[3].number_input("Spokes", 1, 12, step=1, key=P + "n_spokes")
+            c[4].number_input("Spoke length (mm)", 5.0, 120.0, step=1.0, key=P + "spoke_length_mm",
+                              help="Braking track to hub carrier.")
+            c[5].number_input("Spoke width (mm)", 1.0, 30.0, step=0.5, key=P + "spoke_width_mm")
+            c[6].number_input("Thickness (mm)", 0.5, 5.0, step=0.1, key=P + "thickness_mm")
+
+            st.markdown("**Sensor** on the spoke")
+            c = st.columns([2, 2, 2, 2, 2])
+            c[0].number_input("Distance from track (mm)", 0.5, 120.0, step=0.5, format="%.2f", key=P + "sensor_mm",
+                              help="Sets the lag: heat takes longer to diffuse further along the spoke.")
+            c[1].number_input("Sensor time constant (s)", 0.0, 60.0, step=0.5, key=P + "sensor_tau_s",
+                              help="The sensor's own response (thermal mass of the PT100 and glue).")
+            c[2].number_input("Target lag (s)", 5.0, 200.0, step=1.0, key=P + "lag_target",
+                              help="Time from a short brake to the sensor's peak.")
+            c[3].number_input("…at speed (km/h)", 0.0, 60.0, step=1.0, key=P + "lag_speed")
+            c[4].button("Place sensor for this lag", on_click=self._set_lag, width="stretch")
+
+            st.markdown("**Cooling** h(v) = h_still + (h_30 − h_still)·(v / 30 km/h)ⁿ")
+            c = st.columns(3)
+            c[0].number_input("h_still (W/m²K)", 1.0, 100.0, step=0.5, key=P + "h_still",
+                              help="When stationary: natural convection + radiation.")
+            c[1].number_input("h_30 (W/m²K)", 1.0, 400.0, step=1.0, key=P + "h_30",
+                              help="Forced convection at 30 km/h.")
+            c[2].number_input("Exponent n", 0.3, 1.2, step=0.05, key=P + "exponent",
+                              help="0.5 laminar … 0.8 turbulent.")
+
+            st.markdown("**Inversion & ambient**")
+            c = st.columns([3, 2, 2, 2])
+            c[0].select_slider("Smoothing λ", self.SMOOTHING, key=P + "smoothing", format_func=lambda v: f"{v:g}",
+                               help="Larger → smoother Q_brake. Affects the shape of Q much more than its energy.")
+            c[1].checkbox("Heat only while slowing / descending", key=P + "constrain",
+                          help="Forbids phantom braking heat while cruising or stopped. Needed for calibration.")
+            amb_opts = ["sensor", "constant"] if r.df["amb_raw"].notna().any() else ["constant"]
+            if self._get("amb_mode") not in amb_opts:
+                st.session_state[P + "amb_mode"] = "constant"
+            c[2].radio("Ambient", amb_opts, key=P + "amb_mode", horizontal=True,
+                       format_func={"sensor": "Ambient sensor", "constant": "Constant"}.get)
+            c[3].number_input("Constant ambient (°C)", -30.0, 50.0, step=0.5, key=P + "amb_const",
+                              disabled=self._get("amb_mode") == "sensor")
+
+            c = st.columns([3, 2, 5])
+            c[0].button("Calibrate on selected region", on_click=self._calibrate, type="primary", width="stretch",
+                        help="Fit h_still, h_30 and the sensor position so the model reproduces the measured "
+                             "trace in the selected region. Pick a stretch with a few clear stops and cooling.")
+            c[1].button("Reset model", on_click=self._reset, width="stretch")
+            msg = st.session_state.get(P + "calib_msg")
+            if msg:
+                getattr(c[2], msg[0])(msg[1])
+
+    # ------------------------------------------------------------------ output
+    def _xvals(self, frame: pd.DataFrame):
+        x, d = self.app.settings.x, self.app.ride.df
+        t_min = frame["t_s"].to_numpy() / 60
+        if x == "distance":
+            return np.interp(t_min, d["t_min"], d["dist_km"])
+        if x == "clock":
+            return d["timestamp"].iloc[0] + pd.to_timedelta(frame["t_s"], unit="s")
+        return t_min
+
+    def figure(self, f: pd.DataFrame) -> go.Figure:
+        xv = self._xvals(f)
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[0.55, 0.45],
+                            specs=[[{}], [{"secondary_y": True}]])
+        fig.add_trace(go.Scatter(x=xv, y=f["sensor_C"], name="Spoke sensor (measured)",
+                                 line=dict(color=DISC_COLOUR, width=2)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["fit_C"], name="Spoke sensor (model)",
+                                 line=dict(color=FIT_COLOUR, width=1.2, dash="dash")), row=1, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["ring_C"], name="Braking track (model)",
+                                 line=dict(color=RING_COLOUR, width=1.2)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["amb_C"], name="Ambient used",
+                                 line=dict(color="#1f77b4", width=1), opacity=0.7), row=1, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["q_W"], name="Q_brake (W)", fill="tozeroy",
+                                 line=dict(color=Q_COLOUR, width=1.2)), row=2, col=1)
+        e = f["energy_kJ"] - f["energy_kJ"].iloc[0]
+        fig.add_trace(go.Scatter(x=xv, y=e, name="Energy in region (kJ)",
+                                 line=dict(color="#555555", width=1.5)), row=2, col=1, secondary_y=True)
+        fig.update_layout(height=620, template="plotly_white", hovermode="x unified",
+                          legend=dict(orientation="h", y=-0.12), margin=dict(l=60, r=60, t=20, b=40))
+        fig.update_yaxes(title_text="Temperature (°C)", row=1, col=1)
+        fig.update_yaxes(title_text="Q_brake (W)", rangemode="tozero", row=2, col=1)
+        fig.update_yaxes(title_text="Energy (kJ)", rangemode="tozero", showgrid=False, row=2, col=1,
+                         secondary_y=True)
+        fig.update_xaxes(title_text=AXES[self.app.settings.x], row=2, col=1)
+        return fig
+
+    def response_figure(self, model: DiscModel) -> go.Figure:
+        fig = go.Figure()
+        for v, dash in ((0, "dot"), (15, "dash"), (30, "solid")):
+            r = model.pulse_response(v, energy_J=3000, pulse_s=3, duration_s=300, dt=0.5)
+            lag = r["t_s"].iloc[int(r["sensor_K"].values.argmax())]
+            fig.add_trace(go.Scatter(x=r["t_s"], y=r["sensor_K"], name=f"sensor, {v} km/h (peak {lag:.0f} s)",
+                                     line=dict(color=DISC_COLOUR, dash=dash)))
+            fig.add_trace(go.Scatter(x=r["t_s"], y=r["ring_K"], name=f"track, {v} km/h",
+                                     line=dict(color=RING_COLOUR, dash=dash, width=1)))
+        fig.update_layout(height=340, template="plotly_white", margin=dict(l=60, r=20, t=40, b=40),
+                          title="Response to a 3 kJ, 3 s brake at constant speed",
+                          xaxis_title="Time after braking (s)", yaxis_title="Rise above ambient (K)")
+        return fig
+
+    def render(self):
+        app, r = self.app, self.app.ride
+        st.subheader("🔥 Braking energy into the disc")
+        st.caption("Inverse heat-conduction model: the spoke sensor lags the braking track, so Q_brake(t) is "
+                   "recovered by inverting the heat equation along the spoke with speed-dependent cooling. "
+                   "Fine timing is smeared over ~5–10 s; energies are much better defined than peak powers.")
+        if not r.df["disc_raw"].notna().sum() > 10:
+            st.info("This ride has no disc temperatures.")
+            return
+        self.controls()
+        model, inv = self.model(), self.inverse_settings()
+        try:
+            res = _estimate_brake_heat(*self._inputs(), model, inv)
+        except Exception as e:
+            st.error(f"Inversion failed: {e}")
+            return
+        t0, t1 = app.region.t_range
+        f = res.frame[res.frame["t_s"].between(t0 * 60, t1 * 60)]
+        if f.empty:
+            st.info("No disc temperatures in the selected region.")
+            return
+        e_region = res.energy_between(t0 * 60, t1 * 60)
+        m = st.columns(5)
+        m[0].metric("Energy into disc (region)", f"{e_region:.1f} kJ", f"whole ride {res.total_kJ:.1f} kJ",
+                    delta_color="off")
+        m[1].metric("Peak Q_brake", f"{f['q_W'].max():.0f} W", f"mean {f['q_W'].mean():.0f} W",
+                    delta_color="off")
+        m[2].metric("Hottest track (model)", f"{f['ring_C'].max():.0f} °C",
+                    f"sensor max {f['sensor_C'].max():.1f} °C", delta_color="off")
+        m[3].metric("Fit error (RMS)", f"{res.rms_K:.2f} K", "whole ride", delta_color="off",
+                    help="Measured vs modelled sensor. Large values mean the model can't explain the data – "
+                         "often cooling too slow/fast or the wrong lag: try Calibrate.")
+        m[4].metric("Sensor lag", f"{res.lag_s:.0f} s", "at median speed", delta_color="off")
+
+        st.plotly_chart(self.figure(f), key=f"brake_{app.region.version}", config={"displaylogo": False})
+        if t1 * 60 > res.frame["t_s"].iloc[-1] - 2 * res.lag_s:
+            st.caption("⚠ The last ~lag seconds of the ride have no later measurements to pin down Q_brake; "
+                       "braking right at the end is under-estimated.")
+
+        c = st.columns([2, 2, 6])
+        c[0].number_input("Rider + bike mass (kg)", 30.0, 200.0, step=1.0, key=self.P + "mass_kg",
+                          help="For the kinetic/potential energy columns in the event table.")
+        c[1].number_input("Event threshold (W)", 1.0, 1000.0, step=5.0, key=self.P + "threshold_W")
+        ev = res.events(threshold_W=float(self._get("threshold_W")), mass_kg=float(self._get("mass_kg")),
+                        t_range_s=(t0 * 60, t1 * 60))
+        st.markdown(f"**Braking events in region** ({len(ev)})")
+        if len(ev):
+            ev = ev.assign(start_min=ev["start_s"] / 60).drop(columns="start_s")
+            ev = ev[["start_min"] + [col for col in ev.columns if col != "start_min"]]
+            st.dataframe(ev, hide_index=True, column_config={
+                "start_min": st.column_config.NumberColumn("Start (min)", format="%.2f"),
+                "duration_s": st.column_config.NumberColumn("Duration (s)", format="%.0f"),
+                "energy_kJ": st.column_config.NumberColumn("Disc energy (kJ)", format="%.2f"),
+                "peak_W": st.column_config.NumberColumn("Peak (W)", format="%.0f"),
+                "mean_W": st.column_config.NumberColumn("Mean (W)", format="%.0f"),
+                "v_start_kmh": st.column_config.NumberColumn("v start (km/h)", format="%.1f"),
+                "v_end_kmh": st.column_config.NumberColumn("v end (km/h)", format="%.1f"),
+                "ring_peak_C": st.column_config.NumberColumn("Track peak (°C)", format="%.0f"),
+                "dKE_kJ": st.column_config.NumberColumn("ΔKE (kJ)", format="%.2f"),
+                "dPE_kJ": st.column_config.NumberColumn("ΔPE (kJ)", format="%.2f"),
+                "disc_share": st.column_config.NumberColumn(
+                    "Disc / (ΔKE+ΔPE)", format="%.2f",
+                    help="Share of the lost kinetic + potential energy that reached this disc. Includes aero "
+                         "and rolling losses and the other brake, so ~0.6–0.8 is typical for a front disc."),
+            })
+        else:
+            st.caption("No braking above the threshold in this region.")
+
+        with st.expander("Model check: lag and cooling"):
+            c = st.columns([3, 2])
+            c[0].plotly_chart(self.response_figure(model), key="brake_response", config={"displaylogo": False})
+            v = np.linspace(0, 60, 61)
+            hf = go.Figure(go.Scatter(x=v, y=model.cooling.h(v / 3.6), line=dict(color=SPEED_COLOUR)))
+            hf.update_layout(height=340, template="plotly_white", margin=dict(l=60, r=20, t=40, b=40),
+                             title="Cooling coefficient h(v)", xaxis_title="Speed (km/h)",
+                             yaxis_title="h (W/m²K)", yaxis_rangemode="tozero")
+            c[1].plotly_chart(hf, key="brake_h", config={"displaylogo": False})
+
+        cols = ["t_s", "speed_ms", "h_W_m2K", "amb_C", "sensor_C", "fit_C", "ring_C", "q_W", "energy_kJ"]
+        st.download_button("Download Q_brake for this region (CSV)", f[cols].to_csv(index=False),
+                           file_name=f"{r.name}_brake_{t0:.1f}-{t1:.1f}min.csv", mime="text/csv")
+
+
 # ====================================================================== the app
 class RideTempApp:
     def __init__(self):
@@ -376,6 +672,10 @@ class RideTempApp:
             s.cmax = c2.number_input("max", value=round(hi, 1), key=f"cmax_{s.map_colour}")
         else:
             s.cmin = s.cmax = None
+
+        sb.header("5 · Braking energy")
+        s.brake = sb.checkbox("Estimate energy into the disc", value=True, key="show_brake",
+                              help="Inverse heat-conduction model (settings in the main page).")
 
     # ------------------------------------------------------------------ region controls
     def _on_slider(self):
@@ -516,6 +816,8 @@ class RideTempApp:
         self.region_section()
         self.stats_section()
         self.trace_section()
+        if self.settings.brake:
+            BrakeEnergySection(self).render()
         self.map_section()
 
 
