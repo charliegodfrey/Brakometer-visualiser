@@ -5,6 +5,8 @@
   ride sources `UploadSource`, `GarminSource`, `SampleSource`)
 * `brakeheat.py` – braking energy into the disc: inverts the heat equation along the spoke (the sensor
   lags the braking track by ~30 s) with speed-dependent cooling to recover Q_brake(t)
+* `aero.py` – aerodynamic drag by Chung's virtual-elevation method, with wind and air density from Open-Meteo
+  and the braking losses from `brakeheat`
 * `garmin_api.py` – `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file
 * `ride_temperatures.ipynb` – the same in Jupyter (`ride.explore()`)
 * `sample_ride.fit` – synthetic ride to try it on
@@ -47,3 +49,15 @@ squares; braking heat is forced to zero whenever the bike is stationary.
    on these, so they matter more than the exact geometry.
 4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
    a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.
+
+## Aerodynamic drag (Chung virtual elevation)
+
+Needs a power meter. Sidebar → *6 · Aerodynamics (Chung)*: enter CdA, Crr, drivetrain efficiency, wheel
+inertia, wind factor (wind at rider height ÷ 10 m wind) and the front disc's share of braking; rider + bike
+mass is in section 5. Nothing is fitted – the app rebuilds the road profile from the power balance with your
+values, and you adjust them until the **virtual elevation** follows the measured elevation (on a lap, until it
+ends where it started). Rising away means CdA/Crr are too low; sinking means too high.
+
+Wind, temperature, humidity and pressure come from Open-Meteo for the ride's time and mean position (rounded
+to ~1 km before sending); choose *Manual* to enter them yourself, e.g. offline. Braking power from the disc
+model is taken out of the balance – the dashed line shows the result without it.

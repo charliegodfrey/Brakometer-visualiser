@@ -19,6 +19,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+from aero import AeroParams, ChungAnalysis, ChungResult, Weather
 from brakeheat import MATERIALS, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
 from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride
@@ -46,6 +47,8 @@ class Settings:
     cmin: float | None = None
     cmax: float | None = None
     brake: bool = True
+    mass_kg: float = 85.0
+    aero: bool = True
 
 
 # ====================================================================== region / zoom state
@@ -304,6 +307,17 @@ class GarminSource(FitSource):
         return "Pick an activity in the table to load it."
 
 
+def x_values(app: "RideTempApp", t_s):
+    """Seconds since the ride start → values on the chosen x axis (min, km or time of day)."""
+    x, d = app.settings.x, app.ride.df
+    t_s = np.asarray(t_s, float)
+    if x == "distance":
+        return np.interp(t_s / 60, d["t_min"], d["dist_km"])
+    if x == "clock":
+        return d["timestamp"].iloc[0] + pd.to_timedelta(t_s, unit="s")
+    return t_s / 60
+
+
 # ====================================================================== braking energy
 Q_COLOUR = "#ff7f0e"
 ELEV_COLOUR = "#8c564b"
@@ -330,7 +344,7 @@ class BrakeEnergySection:
         "thickness_mm": D.thickness_mm, "sensor_mm": D.sensor_mm, "sensor_tau_s": D.sensor_tau_s,
         "h_still": D.cooling.h_still, "h_30": D.cooling.h_30, "exponent": D.cooling.exponent,
         "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "sensor", "amb_const": 15.0,   # amb_const: per ride
-        "mass_kg": 85.0, "lag_target": 30.0, "lag_speed": 20.0, "threshold_W": 30.0,
+        "lag_target": 30.0, "lag_speed": 20.0, "threshold_W": 30.0,
     }
     SMOOTHING = [1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0]
 
@@ -478,13 +492,7 @@ class BrakeEnergySection:
 
     # ------------------------------------------------------------------ output
     def _xvals(self, frame: pd.DataFrame):
-        x, d = self.app.settings.x, self.app.ride.df
-        t_min = frame["t_s"].to_numpy() / 60
-        if x == "distance":
-            return np.interp(t_min, d["t_min"], d["dist_km"])
-        if x == "clock":
-            return d["timestamp"].iloc[0] + pd.to_timedelta(frame["t_s"], unit="s")
-        return t_min
+        return x_values(self.app, frame["t_s"])
 
     def _ride_series(self, frame: pd.DataFrame, col: str, smooth_s: int = 1) -> np.ndarray | None:
         """A ride column (e.g. altitude, power) interpolated onto the result's 1 s grid."""
@@ -557,7 +565,8 @@ class BrakeEnergySection:
                           xaxis_title="Time after braking (s)", yaxis_title="Rise above ambient (K)")
         return fig
 
-    def render(self):
+    def render(self) -> BrakeHeatResult | None:
+        """Draw the section; returns the whole-ride result (used by the aerodynamics section)."""
         app, r = self.app, self.app.ride
         st.subheader("🔥 Braking energy into the disc")
         st.caption("Inverse heat-conduction model: the spoke sensor lags the braking track, so Q_brake(t) is "
@@ -565,19 +574,19 @@ class BrakeEnergySection:
                    "Fine timing is smeared over ~5–10 s; energies are much better defined than peak powers.")
         if not r.df["disc_raw"].notna().sum() > 10:
             st.info("This ride has no disc temperatures.")
-            return
+            return None
         self.controls()
         model, inv = self.model(), self.inverse_settings()
         try:
             res = _estimate_brake_heat(*self._inputs(), model, inv)
         except Exception as e:
             st.error(f"Inversion failed: {e}")
-            return
+            return None
         t0, t1 = app.region.t_range
         f = res.frame[res.frame["t_s"].between(t0 * 60, t1 * 60)]
         if f.empty:
             st.info("No disc temperatures in the selected region.")
-            return
+            return res
         e_region = res.energy_between(t0 * 60, t1 * 60)
         m = st.columns(5)
         m[0].metric("Energy into disc (region)", f"{e_region:.1f} kJ", f"whole ride {res.total_kJ:.1f} kJ",
@@ -596,11 +605,9 @@ class BrakeEnergySection:
             st.caption("⚠ The last ~lag seconds of the ride have no later measurements to pin down Q_brake; "
                        "braking right at the end is under-estimated.")
 
-        c = st.columns([2, 2, 6])
-        c[0].number_input("Rider + bike mass (kg)", 30.0, 200.0, step=1.0, key=self.P + "mass_kg",
-                          help="For the kinetic/potential energy columns in the event table.")
-        c[1].number_input("Event threshold (W)", 1.0, 1000.0, step=5.0, key=self.P + "threshold_W")
-        ev = res.events(threshold_W=float(self._get("threshold_W")), mass_kg=float(self._get("mass_kg")),
+        c = st.columns([2, 8])
+        c[0].number_input("Event threshold (W)", 1.0, 1000.0, step=5.0, key=self.P + "threshold_W")
+        ev = res.events(threshold_W=float(self._get("threshold_W")), mass_kg=app.settings.mass_kg,
                         t_range_s=(t0 * 60, t1 * 60))
         st.markdown(f"**Braking events in region** ({len(ev)})")
         if len(ev):
@@ -638,6 +645,201 @@ class BrakeEnergySection:
         cols = ["t_s", "speed_ms", "h_W_m2K", "amb_C", "sensor_C", "fit_C", "ring_C", "q_W", "energy_kJ"]
         st.download_button("Download Q_brake for this region (CSV)", f[cols].to_csv(index=False),
                            file_name=f"{r.name}_brake_{t0:.1f}-{t1:.1f}min.csv", mime="text/csv")
+        return res
+
+
+# ====================================================================== aerodynamics (Chung)
+VE_COLOUR = "#111111"
+AIR_COLOUR = "#17becf"
+
+
+@st.cache_data(show_spinner="Fetching weather from Open-Meteo…", ttl=24 * 3600, max_entries=32)
+def _fetch_weather(lat: float, lon: float, t_start: str, t_end: str, source: str) -> Weather:
+    return Weather.open_meteo(lat, lon, pd.Timestamp(t_start), pd.Timestamp(t_end), source)
+
+
+class AeroSection:
+    """Chung virtual elevation with the user's CdA and Crr (no fitting), wind and air density from
+    Open-Meteo, and the braking power from the inverse heat model."""
+
+    P = "ae_"
+    D = AeroParams()
+    DEFAULTS = {"cda": D.cda, "crr": D.crr, "eta": D.eta, "inertia_kg": D.inertia_kg,
+                "wind_factor": D.wind_factor, "front_share": D.front_share,
+                "source": "auto", "temp_from": "sensor",
+                "m_wind": 3.0, "m_dir": 270.0, "m_temp": 10.0, "m_rh": 75.0, "m_p": 1013.25}
+    SOURCES = {"auto": "Open-Meteo (auto)", "forecast": "Open-Meteo historical forecast",
+               "era5": "Open-Meteo ERA5 reanalysis", "manual": "Manual (constant)"}
+
+    def __init__(self, app: "RideTempApp", brake: BrakeHeatResult | None):
+        self.app, self.brake = app, brake
+        self._defaults()
+
+    @classmethod
+    def _defaults(cls):
+        for k, v in cls.DEFAULTS.items():
+            st.session_state.setdefault(cls.P + k, v)
+
+    def _get(self, k):
+        return st.session_state[self.P + k]
+
+    # ------------------------------------------------------------------ sidebar
+    @classmethod
+    def sidebar(cls):
+        cls._defaults()
+        sb, P = st.sidebar, cls.P
+        c1, c2 = sb.columns(2)
+        c1.number_input("CdA (m²)", 0.05, 1.5, step=0.005, format="%.3f", key=P + "cda")
+        c2.number_input("Crr", 0.0005, 0.03, step=0.0005, format="%.4f", key=P + "crr")
+        c1, c2 = sb.columns(2)
+        c1.number_input("Drivetrain η", 0.85, 1.0, step=0.005, format="%.3f", key=P + "eta",
+                        help="Share of crank power reaching the wheel.")
+        c2.number_input("Wheel inertia (kg)", 0.0, 5.0, step=0.1, key=P + "inertia_kg",
+                        help="Rotational inertia of the wheels as an equivalent extra mass, I/r².")
+        c1, c2 = sb.columns(2)
+        c1.number_input("Wind factor", 0.0, 1.5, step=0.05, key=P + "wind_factor",
+                        help="Wind at rider height ÷ wind at 10 m (about 0.5–0.7 in open country, lower when sheltered).")
+        c2.number_input("Front disc share", 0.2, 1.0, step=0.05, key=P + "front_share",
+                        help="Front disc's share of all braking energy. Total braking power = Q_brake ÷ this.")
+
+    # ------------------------------------------------------------------ data
+    def params(self) -> AeroParams:
+        g = self._get
+        return AeroParams(mass_kg=self.app.settings.mass_kg, cda=float(g("cda")), crr=float(g("crr")),
+                          eta=float(g("eta")), inertia_kg=float(g("inertia_kg")),
+                          wind_factor=float(g("wind_factor")), front_share=float(g("front_share")))
+
+    def weather(self) -> Weather:
+        g, d = self._get, self.app.ride.df
+        if g("source") == "manual":
+            return Weather.manual(float(g("m_wind")), float(g("m_dir")), float(g("m_temp")), float(g("m_rh")),
+                                  float(g("m_p")), 0.0)
+        lat, lon = float(d["lat"].mean()), float(d["lon"].mean())
+        return _fetch_weather(round(lat, 2), round(lon, 2), d["timestamp"].iloc[0].isoformat(),
+                              d["timestamp"].iloc[-1].isoformat(), g("source"))
+
+    def controls(self, has_amb: bool):
+        P = self.P
+        c = st.columns([3, 2, 5])
+        c[0].selectbox("Wind & air data", list(self.SOURCES), format_func=self.SOURCES.get, key=P + "source",
+                       help="Open-Meteo at the ride's mean position (rounded to 0.01°, ~1 km, before sending). "
+                            "Historical forecast uses high-resolution models (2022 onwards); ERA5 is reanalysis.")
+        opts = ["sensor", "weather"] if has_amb else ["weather"]
+        if self._get("temp_from") not in opts:
+            st.session_state[P + "temp_from"] = "weather"
+        c[1].radio("Air temperature for ρ", opts, key=P + "temp_from", horizontal=True,
+                   format_func={"sensor": "Ambient sensor", "weather": "Weather data"}.get)
+        if self._get("source") == "manual":
+            m = st.columns(5)
+            m[0].number_input("Wind at 10 m (m/s)", 0.0, 40.0, step=0.5, key=P + "m_wind")
+            m[1].number_input("Wind from (°)", 0.0, 360.0, step=5.0, key=P + "m_dir")
+            m[2].number_input("Temperature (°C)", -30.0, 45.0, step=0.5, key=P + "m_temp")
+            m[3].number_input("Humidity (%)", 0.0, 100.0, step=1.0, key=P + "m_rh")
+            m[4].number_input("Sea-level pressure (hPa)", 900.0, 1100.0, step=0.5, key=P + "m_p")
+
+    def analyse(self, weather: Weather) -> ChungResult:
+        s, r = self.app.settings, self.app.ride
+        w = r.window("time", self.app.region.t_range, s.disc_offset, s.amb_offset)
+        amb = w["amb_C"].to_numpy() if self._get("temp_from") == "sensor" else None
+        b = self.brake
+        return ChungAnalysis(self.params()).run(
+            r.df["timestamp"].iloc[0], (w["t_min"] * 60).to_numpy(), w["speed"].to_numpy(), w["power"].to_numpy(),
+            w["altitude"].to_numpy(), w["lat"].to_numpy(), w["lon"].to_numpy(), weather,
+            None if b is None else b.frame["t_s"].to_numpy(), None if b is None else b.frame["q_W"].to_numpy(),
+            amb)
+
+    # ------------------------------------------------------------------ output
+    def figure(self, f: pd.DataFrame) -> go.Figure:
+        xv = x_values(self.app, f["t_s"])
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.05, row_heights=[0.45, 0.25, 0.30],
+                            specs=[[{}], [{}], [{"secondary_y": True}]])
+        has_alt = f["alt_m"].notna().any()
+        if has_alt:
+            fig.add_trace(go.Scatter(x=xv, y=f["alt_m"], name="Measured elevation",
+                                     line=dict(color=ELEV_COLOUR, width=2)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["ve_m"], name="Virtual elevation (with braking)",
+                                 line=dict(color=VE_COLOUR, width=1.5)), row=1, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["ve_nobrake_m"], name="Virtual elevation (braking ignored)",
+                                 line=dict(color="#999999", width=1.2, dash="dash")), row=1, col=1)
+        if has_alt:
+            fig.add_trace(go.Scatter(x=xv, y=f["err_m"], name="VE − measured (with braking)", showlegend=False,
+                                     line=dict(color=VE_COLOUR, width=1.3)), row=2, col=1)
+            fig.add_trace(go.Scatter(x=xv, y=f["err_nobrake_m"], name="VE − measured (braking ignored)",
+                                     showlegend=False, line=dict(color="#999999", width=1, dash="dash")),
+                          row=2, col=1)
+            fig.add_hline(y=0, line=dict(color="#cccccc", width=1), row=2, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["speed_ms"] * 3.6, name="Ground speed (km/h)",
+                                 line=dict(color=SPEED_COLOUR, width=1.3)), row=3, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["v_air_ms"] * 3.6, name="Air speed (km/h)",
+                                 line=dict(color=AIR_COLOUR, width=1)), row=3, col=1)
+        fig.add_trace(go.Scatter(x=xv, y=f["power_W"], name="Rider power (W)", opacity=0.7,
+                                 line=dict(color=POWER_COLOUR, width=1)), row=3, col=1, secondary_y=True)
+        if f["P_brake"].any():
+            fig.add_trace(go.Scatter(x=xv, y=f["P_brake"], name="Braking power, all brakes (W)", fill="tozeroy",
+                                     line=dict(color=Q_COLOUR, width=1)), row=3, col=1, secondary_y=True)
+        fig.update_layout(height=780, template="plotly_white", hovermode="x unified",
+                          legend=dict(orientation="h", y=-0.1), margin=dict(l=60, r=60, t=20, b=40))
+        fig.update_yaxes(title_text="Elevation (m)", row=1, col=1)
+        fig.update_yaxes(title_text="VE error (m)", row=2, col=1)
+        fig.update_yaxes(title_text="Speed (km/h)", rangemode="tozero", row=3, col=1)
+        fig.update_yaxes(title_text="Power (W)", rangemode="tozero", showgrid=False, row=3, col=1, secondary_y=True)
+        fig.update_xaxes(title_text=AXES[self.app.settings.x], row=3, col=1)
+        return fig
+
+    def render(self):
+        app, r = self.app, self.app.ride
+        st.subheader("🌬️ Aerodynamic drag – virtual elevation (Chung)")
+        st.caption("Elevation is rebuilt from the power balance η·P = drag + rolling + braking + kinetic + "
+                   "potential energy, using your CdA and Crr. If they're right the virtual elevation follows "
+                   "the real road (and closes on a loop): rising away → CdA/Crr too low, sinking → too high. "
+                   "Braking power from the disc model is removed; without it every stop looks like a drop.")
+        self.controls(has_amb=bool(r.df["amb_raw"].notna().any()))
+        if self.brake is None:
+            st.warning("Braking energy isn't available (section 5 is off or failed), so braking is ignored here.")
+        try:
+            weather = self.weather()
+        except Exception as e:
+            st.error(f"Could not get weather: {e}. Choose *Manual (constant)* to enter it yourself.")
+            return
+        try:
+            res = self.analyse(weather)
+        except Exception as e:
+            st.error(f"Virtual-elevation analysis failed: {e}")
+            return
+        f = res.frame
+        m = st.columns(5)
+        m[0].metric("VE error (RMS)", f"{res.rms_m:.2f} m", f"braking ignored {res.rms_nobrake_m:.2f} m",
+                    delta_color="off")
+        m[1].metric("VE drift at end", f"{res.drift_m:+.2f} m",
+                    f"braking ignored {f['err_nobrake_m'].dropna().iloc[-1]:+.2f} m"
+                    if f["err_nobrake_m"].notna().any() else None, delta_color="off",
+                    help="Positive: VE ends above the road → more energy than drag+rolling account for "
+                         "(CdA/Crr too low, or braking under-estimated).")
+        m[2].metric("Air density", f"{f['rho'].mean():.4f} kg/m³",
+                    f"{f['temp_C'].mean():.1f} °C · {f['p_hPa'].mean():.0f} hPa", delta_color="off")
+        wf = weather.at([r.df["timestamp"].iloc[0] + pd.Timedelta(seconds=float(f["t_s"].mean()))]).iloc[0]
+        m[3].metric("Wind at 10 m", f"{wf['wind_ms']:.1f} m/s", f"from {wf['wind_from_deg']:.0f}° · "
+                    f"{weather.source}", delta_color="off")
+        m[4].metric("Mean headwind (rider)", f"{f['headwind_ms'].mean():+.2f} m/s",
+                    f"wind factor {res.params.wind_factor:.2f}", delta_color="off")
+
+        st.plotly_chart(self.figure(f), key=f"aero_{app.region.version}", config={"displaylogo": False})
+
+        c = st.columns([2, 3])
+        with c[0]:
+            st.markdown("**Energy budget for the region**")
+            st.dataframe(res.budget(), column_config={"kJ": st.column_config.NumberColumn(format="%.2f")})
+        with c[1]:
+            st.markdown("**How to read it**")
+            st.markdown("- Pick a region that starts and ends at the same place (a lap) – VE drift should be ≈ 0.\n"
+                        "- Change CdA until the laps line up; Crr shifts VE mostly at low speed, CdA at high speed.\n"
+                        "- Compare the solid and dashed lines to see how much the braking correction matters.\n"
+                        "- Gusty or sheltered roads: adjust the wind factor, or use calm-day rides.")
+        cols = ["t_s", "speed_ms", "power_W", "alt_m", "heading_deg", "wind_ms", "wind_from_deg", "headwind_ms",
+                "v_air_ms", "rho", "P_aero", "P_roll", "P_brake", "ve_m", "ve_nobrake_m"]
+        t0, t1 = app.region.t_range
+        st.download_button("Download virtual elevation for this region (CSV)", f[cols].to_csv(index=False),
+                           file_name=f"{r.name}_chung_{t0:.1f}-{t1:.1f}min.csv", mime="text/csv")
 
 
 # ====================================================================== the app
@@ -724,6 +926,15 @@ class RideTempApp:
         sb.header("5 · Braking energy")
         s.brake = sb.checkbox("Estimate energy into the disc", value=True, key="show_brake",
                               help="Inverse heat-conduction model (settings in the main page).")
+        s.mass_kg = float(sb.number_input("Rider + bike mass (kg)", 30.0, 200.0, 85.0, 0.5, key="mass_kg",
+                                          help="Used for the braking-event energy check and the Chung analysis."))
+
+        sb.header("6 · Aerodynamics (Chung)")
+        s.aero = sb.checkbox("Virtual elevation", value=r.has_power, disabled=not r.has_power, key="show_aero",
+                             help="Needs a power meter." if not r.has_power else
+                             "Chung's virtual-elevation method with your CdA and Crr (no fitting).")
+        if s.aero:
+            AeroSection.sidebar()
 
     # ------------------------------------------------------------------ region controls
     def _on_slider(self):
@@ -865,7 +1076,11 @@ class RideTempApp:
         self.stats_section()
         self.trace_section()
         if self.settings.brake:
-            BrakeEnergySection(self).render()
+            brake_res = BrakeEnergySection(self).render()
+        else:
+            brake_res = None
+        if self.settings.aero and self.ride.has_power:
+            AeroSection(self, brake_res).render()
         self.map_section()
 
 

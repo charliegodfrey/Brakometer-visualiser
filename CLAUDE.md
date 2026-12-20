@@ -24,6 +24,7 @@ PT100 / TMP007 ──► ESP32 ──BLE notify 1 Hz──► Connect IQ data fi
 | File | What it is |
 |---|---|
 | `ridetemp.py` | `Ride` class: load a FIT file (path **or bytes**), select a region, plot, map, summarise, export |
+| `aero.py` | Chung virtual elevation: `Weather` (Open-Meteo via `openmeteo-requests`), `air_density`, `AeroParams`, `ChungAnalysis` |
 | `brakeheat.py` | Inverse heat model: `DiscModel`, `Cooling`, `BrakeHeatEstimator` → Q_brake(t) into the disc |
 | `streamlit_app.py` | Streamlit app built on `Ride` (+ `BrakeEnergySection` using `brakeheat`) |
 | `garmin_api.py` | `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file |
@@ -66,6 +67,17 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   (`disc_share` ≈ 0.7 for a front disc on a hard stop). Peak powers are smeared ~5–10 s; energies are robust.
 * The repo's `sample_ride.fit` has an almost lag-free disc trace (calibration puts the sensor at ~1 mm).
 
+### `aero` (CdA/Crr by virtual elevation – user-chosen values, **no fitting**)
+* dh = [η·P − ½ρCdA·v_air|v_air|·v − Crr·m·g·v − P_brake]·dt − ½m_eff·Δ(v²), all ÷ m·g; VE starts at the
+  measured altitude at the region start. Mid-step speeds, exact kinetic-energy change (works at v = 0).
+* P_brake = brakeheat `q_W` (front disc) ÷ `front_share`. VE without braking is shown alongside.
+* Wind: Open-Meteo hourly 10 m wind at the ride's mean position (**rounded to 0.01° before sending**),
+  interpolated as a vector, × `wind_factor`, projected on the smoothed GPS heading (positive = headwind).
+  `historical-forecast-api` (2022+, high-res) with ERA5 `archive-api` fallback; or `Weather.manual`.
+* ρ: moist air from T (ambient sensor or weather), RH, surface pressure corrected from the weather grid
+  elevation (`Elevation()`, e.g. 342 m vs ride 120 m) to the ride altitude.
+* Synthetic loop test: true params → VE RMS 0.3 m; CdA ±10 % → ±30 m drift; no braking → +13 m drift.
+
 ### `streamlit_app.py` structure
 * `Settings` (dataclass) – sidebar values.
 * `Region` – selected range stored **canonically in elapsed minutes**, with zoom history and a
@@ -77,6 +89,9 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `BrakeEnergySection` – model widgets (`bh_*` session keys, changed only in callbacks: *Place sensor for
   this lag*, *Calibrate on selected region*, *Reset*), inversion on the whole ride via cached
   `_estimate_brake_heat`, region slice for plots/metrics/events.
+* `AeroSection` – sidebar inputs (`ae_*` keys; mass is the shared sidebar `mass_kg`), weather via cached
+  `_fetch_weather`, Chung on the selected region using the braking result returned by
+  `BrakeEnergySection.render()`.
 * `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
 
 Streamlit gotchas used deliberately:
