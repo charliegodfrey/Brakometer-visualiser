@@ -99,6 +99,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   `"series"` / `"map"`; the tile-free map also sets `meta.xy_unit_m`. Uses Plotly internals:
   `_fullLayout.map._subplot.map.project()` (MapLibre) and axis `l2p`/`_offset`. Clock-axis hover x is a
   UTC wall-time string. Verified in headless Edge (Playwright) for all axes and both map modes.
+* Layout: with *Keep map beside the charts* (default) the page below the region controls is
+  `st.columns([3, 2])`; the map sits in `container(key="sticky_map")` and CSS makes that **column**
+  `position: sticky` (`:has(.st-key-sticky_map)`, wide screens only, ≥ 900 px). `Ride.map(width_px=…)` sets the
+  tile map's zoom from the panel size (Web-Mercator fit, 420 px for the side panel).
+* A running Streamlit server reruns `streamlit_app.py` on change but can keep **old imported modules**
+  (`ridetemp`, …) → `AttributeError`/`TypeError` on new API. Restart the server / reboot Streamlit Cloud.
 * `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
 
 Streamlit gotchas used deliberately:

@@ -21,7 +21,8 @@ both plots zoom to that region. Use the Region slider for fine adjustment, **◀
 **Full ride** to reset. Tick *Fixed colour scale* to keep map colours comparable while zooming.
 
 **Linked map marker:** move the cursor along any of the time-series charts and a marker follows along
-the route on the map (with or without map tiles).
+the route on the map (with or without map tiles). The map stays in view on the right while you scroll;
+untick *Keep map beside the charts* (sidebar → Map) for full-width charts with the map at the bottom.
 
 Field names default to `ext_temp` (disc) and `int_temp` (ambient); change them in the sidebar.
 

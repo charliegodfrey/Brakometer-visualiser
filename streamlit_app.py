@@ -41,6 +41,7 @@ class Settings:
     disc_offset: float = 0.0
     amb_offset: float = 0.0
     show_map: bool = True
+    map_side: bool = True
     map_colour: str = "disc"
     tiles: bool = True
     fix_scale: bool = False
@@ -949,6 +950,9 @@ class RideTempApp:
 
         sb.header("4 · Map")
         s.show_map = sb.checkbox("Show map", value=r.has_gps, disabled=not r.has_gps, key="show_map")
+        s.map_side = sb.checkbox("Keep map beside the charts", value=True, key="map_side", disabled=not s.show_map,
+                                 help="The map stays in view on the right while you scroll the charts. "
+                                      "Untick for full-width charts with the map at the bottom.")
         s.map_colour = sb.selectbox("Colour by", list(Ride.MAP_COLOURS), format_func=Ride.MAP_COLOURS.get,
                                     key="map_colour")
         s.tiles = sb.checkbox("Background map tiles", value=True, key="tiles",
@@ -1072,7 +1076,9 @@ class RideTempApp:
         xr = self.region.t_range
         frame, _, _ = r.map_frame("time", xr, s.map_colour, s.disc_offset, s.amb_offset)
         fig = r.map(x="time", xrange=xr, colour_by=s.map_colour, disc_offset=s.disc_offset,
-                    amb_offset=s.amb_offset, cmin=s.cmin, cmax=s.cmax, basemap=s.tiles, height=560, show=False)
+                    amb_offset=s.amb_offset, cmin=s.cmin, cmax=s.cmax, basemap=s.tiles,
+                    height=self.MAP_SIDE_HEIGHT if s.map_side else 560,
+                    width_px=self.MAP_SIDE_WIDTH if s.map_side else 1000, show=False)
         fig.update_layout(dragmode="lasso", title=None, margin=dict(t=10),
                           meta={**(fig.layout.meta or {}), "ride_link": "map"})
         key = f"map_{self.region.version}_{s.tiles}"
@@ -1105,6 +1111,30 @@ class RideTempApp:
             st.download_button("Download this region (CSV)", w[[c for c in cols if c in w]].to_csv(index=False),
                                file_name=f"{r.name}_{t0:.1f}-{t1:.1f}min.csv", mime="text/csv")
 
+    # ------------------------------------------------------------------ layout
+    MAP_SIDE_HEIGHT = 620
+    MAP_SIDE_WIDTH = 420               # typical width of the side column (for the map's initial zoom)
+    # The column holding the map sticks below Streamlit's header while the charts column scrolls.
+    # Only on wide screens: narrower ones stack the columns, where a sticky map would cover the charts.
+    STICKY_CSS = """<style>
+    @media (min-width: 900px) {
+      [data-testid="stColumn"]:has(.st-key-sticky_map) {
+        position: sticky; top: 3.75rem; align-self: flex-start; z-index: 2;
+      }
+      /* the charts column is narrower: smaller headline numbers so five fit in a row */
+      [data-testid="stHorizontalBlock"]:has(.st-key-sticky_map) [data-testid="stMetricValue"] {
+        font-size: 1.45rem;
+      }
+    }
+    </style>"""
+
+    def content_sections(self):
+        self.stats_section()
+        self.trace_section()
+        brake_res = BrakeEnergySection(self).render() if self.settings.brake else None
+        if self.settings.aero and self.ride.has_power:
+            AeroSection(self, brake_res).render()
+
     # ------------------------------------------------------------------ run
     def run(self):
         st.title("🌡️ Ride temperatures")
@@ -1115,15 +1145,17 @@ class RideTempApp:
         st.caption(f"**{self.ride.name}** · disc field: `{self.ride.disc_field}` · "
                    f"ambient field: `{self.ride.amb_field}`")
         self.region_section()
-        self.stats_section()
-        self.trace_section()
-        if self.settings.brake:
-            brake_res = BrakeEnergySection(self).render()
+        s = self.settings
+        if s.show_map and self.ride.has_gps and s.map_side:
+            st.markdown(self.STICKY_CSS, unsafe_allow_html=True)
+            left, right = st.columns([3, 2], gap="medium")
+            with right.container(key="sticky_map"):
+                self.map_section()
+            with left:
+                self.content_sections()
         else:
-            brake_res = None
-        if self.settings.aero and self.ride.has_power:
-            AeroSection(self, brake_res).render()
-        self.map_section()
+            self.content_sections()
+            self.map_section()
         if self.settings.show_map and self.ride.has_gps:
             MapHoverLink(self.ride, self.settings.x).mount()
 

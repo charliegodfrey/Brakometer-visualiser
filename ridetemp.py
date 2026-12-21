@@ -266,12 +266,14 @@ class Ride:
             disc_offset: float | None = None, amb_offset: float | None = None,
             cmin: float | None = None, cmax: float | None = None, colorscale: str = "plasma",
             point_size: int = 6, height: int = 560, style: str = "open-street-map",
-            basemap: bool = True, xy_units: str | None = None, show: bool = True) -> go.Figure:
+            basemap: bool = True, xy_units: str | None = None, width_px: int = 1000,
+            show: bool = True) -> go.Figure:
         """Route map coloured by disc temperature (colour_by='disc'), ambient ('ambient'),
         disc − ambient ('rise'), speed or power. The selected window is highlighted on top of
         the full route in grey.
         basemap=False draws the route on plain axes in metres/km east and north of the start
-        (no map tiles, works offline). xy_units: 'm', 'km' or None (automatic)."""
+        (no map tiles, works offline). xy_units: 'm', 'km' or None (automatic).
+        width_px: roughly how wide the map will be drawn, so the tile map's zoom fits the route."""
         if not self.has_gps:
             raise ValueError("This ride has no GPS positions.")
         w, c, label = self.map_frame(x, xrange, colour_by, disc_offset, amb_offset)
@@ -326,8 +328,11 @@ class Ride:
         # zoom to the selected window
         lat0, lat1 = w["lat"].min(), w["lat"].max()
         lon0, lon1 = w["lon"].min(), w["lon"].max()
-        span = max(lat1 - lat0, (lon1 - lon0) * np.cos(np.radians((lat0 + lat1) / 2)), 1e-4)
-        zoom = float(np.clip(np.log2(360 / span) - 1.2, 3, 17))
+        # Web-Mercator zoom z shows 512·2^z px per 360° of longitude; fit both directions, with a margin
+        coslat = np.cos(np.radians((lat0 + lat1) / 2))
+        dlon, dlat = max(lon1 - lon0, 1e-4), max(lat1 - lat0, 1e-4) / coslat
+        plot_h = max(height - 40, 100)
+        zoom = float(np.clip(np.log2(min(width_px / dlon, plot_h / dlat) * 360 / 512) - 0.45, 3, 17))
         fig.update_layout(map=dict(style=style, zoom=zoom, center=dict(lat=(lat0 + lat1) / 2, lon=(lon0 + lon1) / 2)),
                           height=height, margin=dict(l=0, r=0, t=40, b=0), showlegend=False,
                           title=f"{self.name} – {label}")
