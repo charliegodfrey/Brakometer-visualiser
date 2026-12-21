@@ -27,6 +27,7 @@ PT100 / TMP007 ──► ESP32 ──BLE notify 1 Hz──► Connect IQ data fi
 | `aero.py` | Chung virtual elevation: `Weather` (Open-Meteo via `openmeteo-requests`), `air_density`, `AeroParams`, `ChungAnalysis` |
 | `brakeheat.py` | Inverse heat model: `DiscModel`, `Cooling`, `BrakeHeatEstimator` → Q_brake(t) into the disc |
 | `streamlit_app.py` | Streamlit app built on `Ride` (+ `BrakeEnergySection` using `brakeheat`) |
+| `map_hover_link.js` | Browser-side chart → map hover marker (mounted by `MapHoverLink`) |
 | `garmin_api.py` | `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file |
 | `ride_temperatures.ipynb` | Jupyter version (`ride.explore()` with ipywidgets) |
 | `sample_ride.fit` | **Synthetic** ride (known physics, no personal data) for testing |
@@ -92,6 +93,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `AeroSection` – sidebar inputs (`ae_*` keys; mass is the shared sidebar `mass_kg`), weather via cached
   `_fetch_weather`, Chung on the selected region using the braking result returned by
   `BrakeEnergySection.render()`.
+* `MapHoverLink` – hovering any time-series chart moves a marker on the route map. Hover events never
+  reach Python, so it's `map_hover_link.js` as an **`st.components.v2`** component (runs in the page, no
+  iframe; registered once via `st.cache_resource`). Charts opt in with `layout.meta.ride_link` =
+  `"series"` / `"map"`; the tile-free map also sets `meta.xy_unit_m`. Uses Plotly internals:
+  `_fullLayout.map._subplot.map.project()` (MapLibre) and axis `l2p`/`_offset`. Clock-axis hover x is a
+  UTC wall-time string. Verified in headless Edge (Playwright) for all axes and both map modes.
 * `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
 
 Streamlit gotchas used deliberately:

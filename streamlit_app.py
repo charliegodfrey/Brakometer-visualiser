@@ -600,7 +600,8 @@ class BrakeEnergySection:
                          "often cooling too slow/fast or the wrong lag: try Calibrate.")
         m[4].metric("Sensor lag", f"{res.lag_s:.0f} s", "at median speed", delta_color="off")
 
-        st.plotly_chart(self.figure(f), key=f"brake_{app.region.version}", config={"displaylogo": False})
+        st.plotly_chart(self.figure(f).update_layout(meta=dict(ride_link="series")),
+                        key=f"brake_{app.region.version}", config={"displaylogo": False})
         if t1 * 60 > res.frame["t_s"].iloc[-1] - 2 * res.lag_s:
             st.caption("⚠ The last ~lag seconds of the ride have no later measurements to pin down Q_brake; "
                        "braking right at the end is under-estimated.")
@@ -823,7 +824,8 @@ class AeroSection:
         m[4].metric("Mean headwind (rider)", f"{f['headwind_ms'].mean():+.2f} m/s",
                     f"wind factor {res.params.wind_factor:.2f}", delta_color="off")
 
-        st.plotly_chart(self.figure(f), key=f"aero_{app.region.version}", config={"displaylogo": False})
+        st.plotly_chart(self.figure(f).update_layout(meta=dict(ride_link="series")),
+                        key=f"aero_{app.region.version}", config={"displaylogo": False})
 
         c = st.columns([2, 3])
         with c[0]:
@@ -840,6 +842,45 @@ class AeroSection:
         t0, t1 = app.region.t_range
         st.download_button("Download virtual elevation for this region (CSV)", f[cols].to_csv(index=False),
                            file_name=f"{r.name}_chung_{t0:.1f}-{t1:.1f}min.csv", mime="text/csv")
+
+
+# ====================================================================== chart → map hover link
+class MapHoverLink:
+    """Moves a marker along the route map as the cursor moves along any time-series chart.
+    Hover events never reach Python, so this is done in the browser (map_hover_link.js, mounted as an
+    st.components.v2 component). Charts take part via layout.meta: ride_link = "series" or "map"."""
+
+    MAX_POINTS = 5000
+
+    def __init__(self, ride: Ride, x: str):
+        self.ride, self.x = ride, x
+
+    @staticmethod
+    @st.cache_resource
+    def _component():
+        # registered once per server: re-registering on every rerun would log a warning each time
+        return st.components.v2.component("ride_map_hover_link",
+                                          js=(APP_DIR / "map_hover_link.js").read_text(encoding="utf-8"))
+
+    def payload(self) -> dict:
+        """The route with x on the charts' axis: minutes, km, or UTC epoch ms (clock)."""
+        d = self.ride.df.dropna(subset=["lat", "lon"])
+        if self.x == "distance":
+            xv = np.maximum.accumulate(d["dist_km"].ffill().fillna(0).to_numpy())
+        elif self.x == "clock":
+            xv = (d["timestamp"] - pd.Timestamp(0, tz="UTC")).dt.total_seconds().to_numpy() * 1000
+        else:
+            xv = d["t_min"].to_numpy()
+        east, north = self.ride.local_xy(d)
+        step = max(1, int(np.ceil(len(d) / self.MAX_POINTS)))
+        sl = slice(None, None, step)
+        return {"mode": self.x, "x": np.round(xv[sl], 5).tolist(),
+                "lat": np.round(d["lat"].to_numpy()[sl], 7).tolist(),
+                "lon": np.round(d["lon"].to_numpy()[sl], 7).tolist(),
+                "east_m": np.round(east[sl], 2).tolist(), "north_m": np.round(north[sl], 2).tolist()}
+
+    def mount(self):
+        self._component()(data=self.payload(), key="ride_map_hover_link")
 
 
 # ====================================================================== the app
@@ -1019,7 +1060,7 @@ class RideTempApp:
                      disc_offset=s.disc_offset, amb_offset=s.amb_offset, power_smooth_s=s.power_avg,
                      elevation=s.elevation, height=480, show=False)
         fig.update_layout(dragmode="select", selectdirection="h", title=None,
-                          margin=dict(t=20))
+                          margin=dict(t=20), meta=dict(ride_link="series"))
         key = f"trace_{self.region.version}"
         st.plotly_chart(fig, key=key, on_select=lambda: self.on_trace_select(key, window),
                         selection_mode=("box",), config={"displaylogo": False})
@@ -1032,7 +1073,8 @@ class RideTempApp:
         frame, _, _ = r.map_frame("time", xr, s.map_colour, s.disc_offset, s.amb_offset)
         fig = r.map(x="time", xrange=xr, colour_by=s.map_colour, disc_offset=s.disc_offset,
                     amb_offset=s.amb_offset, cmin=s.cmin, cmax=s.cmax, basemap=s.tiles, height=560, show=False)
-        fig.update_layout(dragmode="lasso", title=None, margin=dict(t=10))
+        fig.update_layout(dragmode="lasso", title=None, margin=dict(t=10),
+                          meta={**(fig.layout.meta or {}), "ride_link": "map"})
         key = f"map_{self.region.version}_{s.tiles}"
         st.plotly_chart(fig, key=key, on_select=lambda: self.on_map_select(key, frame),
                         selection_mode=("box", "lasso"), config={"displaylogo": False, "scrollZoom": True})
@@ -1082,6 +1124,8 @@ class RideTempApp:
         if self.settings.aero and self.ride.has_power:
             AeroSection(self, brake_res).render()
         self.map_section()
+        if self.settings.show_map and self.ride.has_gps:
+            MapHoverLink(self.ride, self.settings.x).mount()
 
 
 if __name__ == "__main__":

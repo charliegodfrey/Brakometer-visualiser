@@ -20,6 +20,9 @@ streamlit run streamlit_app.py
 both plots zoom to that region. Use the Region slider for fine adjustment, **◀ Back** to undo and
 **Full ride** to reset. Tick *Fixed colour scale* to keep map colours comparable while zooming.
 
+**Linked map marker:** move the cursor along any of the time-series charts and a marker follows along
+the route on the map (with or without map tiles).
+
 Field names default to `ext_temp` (disc) and `int_temp` (ambient); change them in the sidebar.
 
 ## Loading rides straight from Garmin Connect

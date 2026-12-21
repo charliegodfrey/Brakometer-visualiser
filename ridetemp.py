@@ -305,7 +305,7 @@ class Ride:
             x0, x1, y0, y1 = wx.min(), wx.max(), wy.min(), wy.max()
             pad = 0.15 * max(x1 - x0, y1 - y0, 20 / k)
             fig.update_layout(height=height, template="plotly_white", showlegend=False,
-                              title=f"{self.name} – {label}",
+                              title=f"{self.name} – {label}", meta=dict(xy_unit_m=k),  # metres per axis unit
                               xaxis=dict(title=f"East of start ({unit})", range=[x0 - pad, x1 + pad],
                                          zeroline=False),
                               yaxis=dict(title=f"North of start ({unit})", range=[y0 - pad, y1 + pad],
