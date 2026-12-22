@@ -566,8 +566,17 @@ class BrakeEnergySection:
                           xaxis_title="Time after braking (s)", yaxis_title="Rise above ambient (K)")
         return fig
 
-    def render(self) -> BrakeHeatResult | None:
-        """Draw the section; returns the whole-ride result (used by the aerodynamics section)."""
+    def compute(self) -> tuple[BrakeHeatResult | None, str | None]:
+        """The whole-ride inversion with the current settings (cached): (result, error message)."""
+        if not self.app.ride.df["disc_raw"].notna().sum() > 10:
+            return None, None
+        try:
+            return _estimate_brake_heat(*self._inputs(), self.model(), self.inverse_settings()), None
+        except Exception as e:
+            return None, str(e)
+
+    def render(self, res: BrakeHeatResult | None = None, error: str | None = None) -> BrakeHeatResult | None:
+        """Draw the section for a result from compute() (computed here if not given)."""
         app, r = self.app, self.app.ride
         st.subheader("🔥 Braking energy into the disc")
         st.caption("Inverse heat-conduction model: the spoke sensor lags the braking track, so Q_brake(t) is "
@@ -577,11 +586,11 @@ class BrakeEnergySection:
             st.info("This ride has no disc temperatures.")
             return None
         self.controls()
-        model, inv = self.model(), self.inverse_settings()
-        try:
-            res = _estimate_brake_heat(*self._inputs(), model, inv)
-        except Exception as e:
-            st.error(f"Inversion failed: {e}")
+        model = self.model()
+        if res is None and error is None:
+            res, error = self.compute()
+        if res is None:
+            st.error(f"Inversion failed: {error}")
             return None
         t0, t1 = app.region.t_range
         f = res.frame[res.frame["t_s"].between(t0 * 60, t1 * 60)]
@@ -892,6 +901,8 @@ class RideTempApp:
         self.ride: Ride | None = None
         self.source: FitSource | None = None
         self.region: Region | None = None
+        self.brake_res: BrakeHeatResult | None = None
+        self.brake_err: str | None = None
 
     # ------------------------------------------------------------------ data
     @staticmethod
@@ -948,13 +959,24 @@ class RideTempApp:
         s.disc_offset = c1.number_input("Disc (°C)", -20.0, 20.0, 0.0, 0.1, format="%.2f", key="disc_off")
         s.amb_offset = c2.number_input("Ambient (°C)", -20.0, 20.0, 0.0, 0.1, format="%.2f", key="amb_off")
 
+        # braking power is needed for the map colours below, before section 5 draws its own widgets
+        self.brake_res, self.brake_err = (BrakeEnergySection(self).compute()
+                                          if st.session_state.get("show_brake", True) else (None, None))
+        if self.brake_res is not None:
+            f = self.brake_res.frame
+            r.df["q_brake_W"] = np.interp(r.df["t_min"] * 60, f["t_s"], f["q_W"], left=np.nan, right=np.nan)
+
         sb.header("4 · Map")
         s.show_map = sb.checkbox("Show map", value=r.has_gps, disabled=not r.has_gps, key="show_map")
         s.map_side = sb.checkbox("Keep map beside the charts", value=True, key="map_side", disabled=not s.show_map,
                                  help="The map stays in view on the right while you scroll the charts. "
                                       "Untick for full-width charts with the map at the bottom.")
-        s.map_colour = sb.selectbox("Colour by", list(Ride.MAP_COLOURS), format_func=Ride.MAP_COLOURS.get,
-                                    key="map_colour")
+        colours = [k for k in Ride.MAP_COLOURS if k != "q_brake" or self.brake_res is not None]
+        if st.session_state.get("map_colour") not in colours:
+            st.session_state["map_colour"] = "disc"       # e.g. Q_brake chosen, then braking switched off
+        s.map_colour = sb.selectbox("Colour by", colours, format_func=Ride.MAP_COLOURS.get, key="map_colour",
+                                    help="Q_brake: braking power into the disc from the inverse heat model "
+                                         "(needs section 5 on).")
         s.tiles = sb.checkbox("Background map tiles", value=True, key="tiles",
                               help="Untick to draw the route on plain axes (works offline).")
         s.fix_scale = sb.checkbox("Fixed colour scale", value=False, key="fix_scale",
@@ -1131,7 +1153,8 @@ class RideTempApp:
     def content_sections(self):
         self.stats_section()
         self.trace_section()
-        brake_res = BrakeEnergySection(self).render() if self.settings.brake else None
+        brake_res = (BrakeEnergySection(self).render(self.brake_res, self.brake_err)
+                     if self.settings.brake else None)
         if self.settings.aero and self.ride.has_power:
             AeroSection(self, brake_res).render()
 

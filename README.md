@@ -23,6 +23,8 @@ both plots zoom to that region. Use the Region slider for fine adjustment, **◀
 **Linked map marker:** move the cursor along any of the time-series charts and a marker follows along
 the route on the map (with or without map tiles). The map stays in view on the right while you scroll;
 untick *Keep map beside the charts* (sidebar → Map) for full-width charts with the map at the bottom.
+*Colour by* (sidebar → Map) switches the route colours between disc temperature, ambient, disc − ambient,
+speed, power and **Q_brake** – the braking power into the disc from the inverse heat model.
 
 Field names default to `ext_temp` (disc) and `int_temp` (ambient); change them in the sidebar.
 

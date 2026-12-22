@@ -43,7 +43,7 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `window(x, xrange, disc_offset, amb_offset)` adds `disc_C`, `amb_C`. `x` is `"time"` (min),
   `"distance"` (km) or `"clock"` (xrange still in minutes).
 * `plot(...)` – temps on the left axis, speed/power on extra right axes. `map(...)` – route coloured by
-  disc / ambient / rise / speed / power; `basemap=False` draws metres/km **east/north of the start**
+  disc / ambient / rise / speed / power / q_brake (needs a `q_brake_W` column, added by the app); `basemap=False` draws metres/km **east/north of the start**
   (`local_xy`, equirectangular). `map_frame(...)` returns exactly the marker rows (marker *i* = row *i*),
   which the app relies on for map selections.
 
@@ -87,6 +87,9 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `FitSource` with `UploadSource`, `GarminSource`, `SampleSource` – `render()` returns `(bytes, name)` or None.
   `GarminSource` keeps the API client, activity table, selection and downloaded files in session state
   (key and token in memory only – never written to disk).
+* Braking is computed in `settings_section` (after the offsets, before the map's *Colour by*) via
+  `BrakeEnergySection.compute()` → `self.brake_res`, which adds `ride.df["q_brake_W"]` for the map;
+  `render(res, err)` later draws the section from that result.
 * `BrakeEnergySection` – model widgets (`bh_*` session keys, changed only in callbacks: *Place sensor for
   this lag*, *Calibrate on selected region*, *Reset*), inversion on the whole ride via cached
   `_estimate_brake_heat`, region slice for plots/metrics/events.

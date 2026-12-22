@@ -250,15 +250,19 @@ class Ride:
         return x, y
 
     MAP_COLOURS = {"disc": "Disc °C", "ambient": "Ambient °C", "rise": "Disc − ambient (K)",
-                   "speed": "Speed km/h", "power": "Power W"}
+                   "speed": "Speed km/h", "power": "Power W", "q_brake": "Q_brake W"}
+    # q_brake needs a 'q_brake_W' column in df (braking power into the disc, added by the app from brakeheat)
 
     def map_frame(self, x: str = "time", xrange=None, colour_by: str = "disc",
                   disc_offset: float | None = None, amb_offset: float | None = None):
         """Rows drawn as coloured markers on the map (in marker order), their colour values
         and the colour label. Marker i on the map is row i of the returned frame."""
         w = self.window(x, xrange, disc_offset, amb_offset).dropna(subset=["lat", "lon"])
-        series = {"disc": w["disc_C"], "ambient": w["amb_C"], "rise": w["disc_C"] - w["amb_C"],
-                  "speed": w["speed_kmh"], "power": w["power"]}[colour_by]
+        if colour_by == "q_brake":
+            series = w["q_brake_W"] if "q_brake_W" in w else pd.Series(np.nan, index=w.index)
+        else:
+            series = {"disc": w["disc_C"], "ambient": w["amb_C"], "rise": w["disc_C"] - w["amb_C"],
+                      "speed": w["speed_kmh"], "power": w["power"]}[colour_by]
         keep = series.notna()
         return w[keep], series[keep], self.MAP_COLOURS[colour_by]
 
