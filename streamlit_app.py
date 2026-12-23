@@ -710,8 +710,9 @@ class AeroSection:
         c1, c2 = sb.columns(2)
         c1.number_input("Wind factor", 0.0, 1.5, step=0.05, key=P + "wind_factor",
                         help="Wind at rider height ÷ wind at 10 m (about 0.5–0.7 in open country, lower when sheltered).")
-        c2.number_input("Front disc share", 0.2, 1.0, step=0.05, key=P + "front_share",
-                        help="Front disc's share of all braking energy. Total braking power = Q_brake ÷ this.")
+        c2.number_input("Fudge factor", 1e-6, 1e6, step=0.05, format="%.6g", key=P + "front_share",
+                        help="Braking power in the energy balance = Q_brake ÷ this. Start from the front disc's "
+                             "share of all braking (≈ 0.7); larger values shrink the braking correction.")
 
     # ------------------------------------------------------------------ data
     def params(self) -> AeroParams:

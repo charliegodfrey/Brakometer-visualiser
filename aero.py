@@ -136,7 +136,7 @@ class AeroParams:
     eta: float = 0.977                # drivetrain efficiency
     inertia_kg: float = 1.0           # wheels' rotational inertia as extra mass, I/r²
     wind_factor: float = 0.6          # wind at rider height / wind at 10 m
-    front_share: float = 0.7          # front disc's share of all braking energy
+    front_share: float = 0.7          # "fudge factor" in the app: P_brake = Q_brake ÷ this (≈ front disc's share)
 
     @property
     def m_eff(self) -> float:

@@ -71,7 +71,8 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 ### `aero` (CdA/Crr by virtual elevation – user-chosen values, **no fitting**)
 * dh = [η·P − ½ρCdA·v_air|v_air|·v − Crr·m·g·v − P_brake]·dt − ½m_eff·Δ(v²), all ÷ m·g; VE starts at the
   measured altitude at the region start. Mid-step speeds, exact kinetic-energy change (works at v = 0).
-* P_brake = brakeheat `q_W` (front disc) ÷ `front_share`. VE without braking is shown alongside.
+* P_brake = brakeheat `q_W` (front disc) ÷ `front_share` (labelled **Fudge factor** in the app, 1e-6 – 1e6,
+  step 0.05, default 0.7). VE without braking is shown alongside.
 * Wind: Open-Meteo hourly 10 m wind at the ride's mean position (**rounded to 0.01° before sending**),
   interpolated as a vector, × `wind_factor`, projected on the smoothed GPS heading (positive = headwind).
   `historical-forecast-api` (2022+, high-res) with ERA5 `archive-api` fallback; or `Weather.manual`.

@@ -59,7 +59,8 @@ squares; braking heat is forced to zero whenever the bike is stationary.
 ## Aerodynamic drag (Chung virtual elevation)
 
 Needs a power meter. Sidebar → *6 · Aerodynamics (Chung)*: enter CdA, Crr, drivetrain efficiency, wheel
-inertia, wind factor (wind at rider height ÷ 10 m wind) and the front disc's share of braking; rider + bike
+inertia, wind factor (wind at rider height ÷ 10 m wind) and the **fudge factor** (braking power = Q_brake ÷
+fudge factor; start from the front disc's share of braking, ≈ 0.7); rider + bike
 mass is in section 5. Nothing is fitted – the app rebuilds the road profile from the power balance with your
 values, and you adjust them until the **virtual elevation** follows the measured elevation (on a lap, until it
 ends where it started). Rising away means CdA/Crr are too low; sinking means too high.
