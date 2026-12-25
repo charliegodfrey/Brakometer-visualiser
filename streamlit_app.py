@@ -10,6 +10,7 @@ Zoom by selecting:
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -354,7 +355,10 @@ class BrakeEnergySection:
         for k, v in self.DEFAULTS.items():
             st.session_state.setdefault(self.P + k, v)
         # default constant ambient: the coolest spoke reading of this ride (set again for each new ride)
-        if st.session_state.get(self.P + "amb_ride") != app.ride.name:
+        if st.session_state.get(self.P + "amb_keep"):            # just loaded from a parameters file
+            st.session_state.pop(self.P + "amb_keep")
+            st.session_state[self.P + "amb_ride"] = app.ride.name
+        elif st.session_state.get(self.P + "amb_ride") != app.ride.name:
             st.session_state[self.P + "amb_ride"] = app.ride.name
             st.session_state[self.P + "amb_const"] = self.ambient_default()
 
@@ -959,6 +963,117 @@ class MapHoverLink:
         self._component()(data=self.payload(), key="ride_map_hover_link")
 
 
+# ====================================================================== parameters file (.json)
+class ParameterFile:
+    """Save every setting that describes the bike, sensors and models to a .json file, and load it back
+    for another ride, so the values don't have to be typed in again. Plot/map display options and the
+    selected region aren't applied on load (the region is recorded for reference only)."""
+
+    FORMAT, VERSION = "brakeometer-parameters", 1
+    UPLOAD_KEY = "param_upload"
+
+    @staticmethod
+    def groups() -> dict[str, dict[str, tuple[str, object]]]:
+        """JSON group → {name in the file: (session-state key, default)}."""
+        bh, ae = BrakeEnergySection, AeroSection
+        return {
+            "fit_fields": {"disc_field": ("disc_field", "ext_temp"), "ambient_field": ("amb_field", "int_temp")},
+            "sensor_offsets": {"disc_C": ("disc_off", 0.0), "ambient_C": ("amb_off", 0.0)},
+            "rider": {"mass_kg": ("mass_kg", 85.0)},
+            "disc_model": {k: (bh.P + k, v) for k, v in bh.DEFAULTS.items()},
+            "aero": {k: (ae.P + k, v) for k, v in ae.DEFAULTS.items()},
+            "aero_fit_fixed": {k: (ae.P + "fix_" + k, v) for k, v in ae.FIT_FIXED_DEFAULT.items()},
+        }
+
+    def __init__(self, app: "RideTempApp"):
+        self.app = app
+
+    # ------------------------------------------------------------------ export
+    def to_dict(self) -> dict:
+        ss, r = st.session_state, self.app.ride
+        out = {"format": self.FORMAT, "version": self.VERSION,
+               "exported_utc": pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds")}
+        if r is not None:
+            out["ride"] = {"name": r.name, "start_utc": r.df["timestamp"].iloc[0].isoformat(),
+                           "region_min": [round(float(v), 3) for v in self.app.region.t_range]}
+        for g, items in self.groups().items():
+            out[g] = {name: self._plain(ss.get(key, default)) for name, (key, default) in items.items()}
+        return out
+
+    @staticmethod
+    def _plain(v):
+        if isinstance(v, (np.generic,)):
+            return v.item()
+        return v
+
+    def download(self):
+        name = Path(self.app.ride.name).stem if self.app.ride is not None else "ride"
+        st.sidebar.download_button("Save parameters (.json)", json.dumps(self.to_dict(), indent=2, ensure_ascii=False),
+                                   file_name=f"{name}_parameters.json", mime="application/json", width="stretch",
+                                   help="Sensor offsets, FIT fields, mass, disc/sensor/cooling model, "
+                                        "Chung inputs and fit tick boxes.")
+
+    # ------------------------------------------------------------------ import
+    @classmethod
+    def apply(cls, data: dict) -> tuple[int, list[str]]:
+        """Write the file's values into session state (call from a callback). → (n applied, problems)."""
+        if data.get("format") != cls.FORMAT:
+            raise ValueError("not a Brakeometer parameters file")
+        ss, n, bad = st.session_state, 0, []
+        for g, items in cls.groups().items():
+            for name, val in (data.get(g) or {}).items():
+                if name not in items:
+                    bad.append(f"{g}.{name} (unknown)")
+                    continue
+                key, default = items[name]
+                try:
+                    if isinstance(default, bool):
+                        val = bool(val)
+                    elif isinstance(default, int):
+                        val = int(val)
+                    elif isinstance(default, float):
+                        val = float(val)
+                    elif isinstance(default, str):
+                        val = str(val)
+                except (TypeError, ValueError):
+                    bad.append(f"{g}.{name} = {val!r}")
+                    continue
+                ss[key] = val
+                n += 1
+        if "smoothing" in (data.get("disc_model") or {}):
+            # select_slider: snap to the nearest available λ
+            ss[BrakeEnergySection.P + "smoothing"] = min(BrakeEnergySection.SMOOTHING,
+                                                         key=lambda s: abs(np.log(s / max(ss[BrakeEnergySection.P + "smoothing"], 1e-12))))
+        if "amb_const" in (data.get("disc_model") or {}):
+            ss[BrakeEnergySection.P + "amb_keep"] = True       # don't replace it with the new ride's default
+        ss.pop(AeroSection.P + "fit_out", None)
+        ss.pop(AeroSection.P + "fit_prev", None)
+        return n, bad
+
+    @classmethod
+    def _on_upload(cls):
+        f = st.session_state.get(cls.UPLOAD_KEY)
+        if f is None:
+            return
+        try:
+            n, bad = cls.apply(json.loads(f.getvalue().decode("utf-8")))
+            msg = ("success", f"Loaded {n} parameters from {f.name}." +
+                   (f" Skipped: {', '.join(bad)}." if bad else ""))
+        except Exception as e:
+            msg = ("error", f"Could not load {f.name}: {e}")
+        st.session_state["param_msg"] = msg
+
+    @classmethod
+    def upload(cls):
+        sb = st.sidebar
+        sb.file_uploader("Load parameters (.json)", type=["json"], key=cls.UPLOAD_KEY, on_change=cls._on_upload,
+                         help="A file saved with *Save parameters* (bottom of the sidebar). Load it before or "
+                              "after the FIT file.")
+        msg = st.session_state.get("param_msg")
+        if msg:
+            getattr(sb, msg[0])(msg[1])
+
+
 # ====================================================================== the app
 class RideTempApp:
     def __init__(self):
@@ -986,6 +1101,7 @@ class RideTempApp:
     def load_section(self) -> bool:
         st.sidebar.header("1 · Ride")
         cls = st.sidebar.radio("Source", self.SOURCES, format_func=lambda c: c.label, key="source")
+        ParameterFile.upload()
         self.source = cls()
         got = self.source.render()
         if got is None:
@@ -998,9 +1114,12 @@ class RideTempApp:
             st.error(f"Could not read the FIT file: {e}")
             return False
         opts = ["(none)"] + fields
+        for key, pref in (("disc_field", "ext_temp"), ("amb_field", "int_temp")):
+            if st.session_state.get(key) not in opts:
+                st.session_state[key] = pref if pref in opts else "(none)"
         c1, c2 = st.sidebar.columns(2)
-        disc = c1.selectbox("Disc field", opts, index=opts.index("ext_temp") if "ext_temp" in opts else 0)
-        amb = c2.selectbox("Ambient field", opts, index=opts.index("int_temp") if "int_temp" in opts else 0)
+        disc = c1.selectbox("Disc field", opts, key="disc_field")
+        amb = c2.selectbox("Ambient field", opts, key="amb_field")
         self.ride = self._load(data, name, None if disc == "(none)" else disc, None if amb == "(none)" else amb)
         self.region = Region(self.ride)
         return True
@@ -1022,8 +1141,10 @@ class RideTempApp:
 
         sb.header("3 · Sensor offsets")
         c1, c2 = sb.columns(2)
-        s.disc_offset = c1.number_input("Disc (°C)", -20.0, 20.0, 0.0, 0.1, format="%.2f", key="disc_off")
-        s.amb_offset = c2.number_input("Ambient (°C)", -20.0, 20.0, 0.0, 0.1, format="%.2f", key="amb_off")
+        for k, v in (("disc_off", 0.0), ("amb_off", 0.0), ("mass_kg", 85.0)):
+            st.session_state.setdefault(k, v)
+        s.disc_offset = c1.number_input("Disc (°C)", -20.0, 20.0, step=0.1, format="%.2f", key="disc_off")
+        s.amb_offset = c2.number_input("Ambient (°C)", -20.0, 20.0, step=0.1, format="%.2f", key="amb_off")
 
         # braking power is needed for the map colours below, before section 5 draws its own widgets
         self.brake_res, self.brake_err = (BrakeEnergySection(self).compute()
@@ -1059,15 +1180,18 @@ class RideTempApp:
         sb.header("5 · Braking energy")
         s.brake = sb.checkbox("Estimate energy into the disc", value=True, key="show_brake",
                               help="Inverse heat-conduction model (settings in the main page).")
-        s.mass_kg = float(sb.number_input("Rider + bike mass (kg)", 30.0, 200.0, 85.0, 0.5, key="mass_kg",
+        s.mass_kg = float(sb.number_input("Rider + bike mass (kg)", 30.0, 200.0, step=0.5, key="mass_kg",
                                           help="Used for the braking-event energy check and the Chung analysis."))
 
         sb.header("6 · Aerodynamics (Chung)")
         s.aero = sb.checkbox("Virtual elevation", value=r.has_power, disabled=not r.has_power, key="show_aero",
                              help="Needs a power meter." if not r.has_power else
-                             "Chung's virtual-elevation method with your CdA and Crr (no fitting).")
+                             "Chung's virtual-elevation method with your CdA and Crr, or a least-squares fit of them.")
         if s.aero:
             AeroSection.sidebar()
+
+        sb.header("7 · Parameters file")
+        ParameterFile(self).download()
 
     # ------------------------------------------------------------------ region controls
     def _on_slider(self):

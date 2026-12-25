@@ -56,6 +56,15 @@ squares; braking heat is forced to zero whenever the bike is stationary.
 4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
    a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.
 
+## Parameters file (.json)
+
+Sidebar → *7 · Parameters file* → **Save parameters (.json)** writes everything you've set up for a bike and
+its sensors: FIT disc/ambient fields, sensor offsets, rider + bike mass, the disc/sensor/cooling model
+(including calibrated h_still and sensor position, smoothing, ambient choice), the Chung inputs (CdA, Crr,
+η, wheel inertia, wind factor, fudge factor, weather source and manual weather) and the fit tick boxes. For
+the next ride, use **Load parameters (.json)** under *1 · Ride* (before or after loading the FIT file). The
+ride name, start time and selected region are recorded in the file for reference but not applied.
+
 ## Aerodynamic drag (Chung virtual elevation)
 
 Needs a power meter. Sidebar → *6 · Aerodynamics (Chung)*: enter CdA, Crr, drivetrain efficiency, wheel

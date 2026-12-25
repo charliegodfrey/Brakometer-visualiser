@@ -118,6 +118,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   tile map's zoom from the panel size (Web-Mercator fit, 420 px for the side panel).
 * A running Streamlit server reruns `streamlit_app.py` on change but can keep **old imported modules**
   (`ridetemp`, …) → `AttributeError`/`TypeError` on new API. Restart the server / reboot Streamlit Cloud.
+* `ParameterFile` – sidebar *Save parameters (.json)* / *Load parameters (.json)* (uploader under section 1,
+  `on_change` callback writes session state). `groups()` maps JSON groups (`fit_fields`, `sensor_offsets`,
+  `rider`, `disc_model` = `bh_*` DEFAULTS, `aero` = `ae_*` DEFAULTS, `aero_fit_fixed`) to session keys; values
+  are cast to the default's type, smoothing snapped to `SMOOTHING`. A loaded `amb_const` sets `bh_amb_keep` so
+  the per-ride "coolest reading" default doesn't overwrite it. Widgets these keys belong to take their defaults
+  from session state (no `value=`/`index=`), otherwise Streamlit warns when a file sets them first.
 * `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
 
 Streamlit gotchas used deliberately:
