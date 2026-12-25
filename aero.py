@@ -7,7 +7,9 @@ Power balance each second (rider power measured at the cranks, η = drivetrain e
 Solving for dh/dt and integrating gives the **virtual elevation** VE(t) – the road profile implied by
 the power, speed and the chosen CdA and Crr. With the right CdA and Crr, VE follows the real elevation
 (and returns to the start height on a loop). Too low a CdA makes VE climb away over the ride; too high
-makes it sink. No fitting is done: you choose CdA and Crr and judge the result.
+makes it sink. Either choose CdA and Crr and judge the result, or let `ChungAnalysis.fit` find the
+values (any of CdA, Crr, η, wheel inertia, wind factor, braking factor) that minimise the RMS of
+VE − measured elevation, with the rest held fixed (bounded non-linear least squares).
 
 Braking: P_brake is the heat put into the front disc by the inverse heat model (brakeheat.py) divided
 by the front disc's share of all braking. Without it, every brake application looks like a sudden
@@ -20,7 +22,7 @@ elevation to the ride's altitude.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pandas as pd
@@ -208,12 +210,12 @@ class ChungAnalysis:
         hdg[np.hypot(dx, dy) < min_step_m] = np.nan                 # barely moving: keep last heading
         return hdg.ffill().bfill().fillna(0.0).to_numpy()
 
-    def run(self, t0: pd.Timestamp, t_s, speed_ms, power_W, altitude_m, lat, lon, weather: Weather,
-            brake_t_s=None, brake_front_W=None, ambient_C=None) -> ChungResult:
-        """t0: UTC time of t_s = 0. Inputs on the ride's time base (any spacing); resampled to 1 s.
+    def prepare(self, t0: pd.Timestamp, t_s, speed_ms, power_W, altitude_m, lat, lon, weather: Weather,
+                brake_t_s=None, brake_front_W=None, ambient_C=None) -> ChungInputs:
+        """Everything that doesn't depend on AeroParams, on a 1 s grid (so a fit doesn't redo it).
+        t0: UTC time of t_s = 0. Inputs on the ride's time base (any spacing).
         brake_t_s / brake_front_W: Q_brake into the front disc (brakeheat result), or None.
         ambient_C: optional measured air temperature (array) used for ρ instead of the weather's."""
-        p = self.params
         t_s = np.asarray(t_s, float)
         grid = np.arange(t_s[0], t_s[-1] + 0.5, 1.0)
 
@@ -243,25 +245,32 @@ class ChungAnalysis:
         p_Pa = pressure_at(w["p_surface_hPa"].to_numpy() * 100, weather.grid_elevation_m, alt_for_p, T)
         rho = air_density(T, w["rh_pct"].to_numpy(), p_Pa)
 
-        # headwind: wind blowing FROM wind_from_deg; positive when it blows against the direction of travel
+        # headwind per unit wind factor: wind blows FROM wind_from_deg; positive against the direction of travel
         rel = np.radians(w["wind_from_deg"].to_numpy() - hdg)
-        headwind = p.wind_factor * w["wind_ms"].to_numpy() * np.cos(rel)
+        hw10 = w["wind_ms"].to_numpy() * np.cos(rel)
 
+        qb = None
         if brake_front_W is not None:
             qb = np.interp(grid, np.asarray(brake_t_s, float), np.nan_to_num(np.asarray(brake_front_W, float)),
                            left=0.0, right=0.0)
-            P_brake = qb / max(p.front_share, 1e-6)
-        else:
-            P_brake = np.zeros(len(grid))
+        return ChungInputs(grid, v, P, alt, hdg, w["wind_ms"].to_numpy(), w["wind_from_deg"].to_numpy(), hw10,
+                           rho, T, p_Pa, qb, weather.source)
+
+    @staticmethod
+    def evaluate(inp: ChungInputs, p: AeroParams) -> ChungResult:
+        """Virtual elevation for one set of parameters."""
+        v, alt = inp.v, inp.alt
+        headwind = p.wind_factor * inp.hw10
+        P_brake = inp.q_front / max(p.front_share, 1e-6) if inp.q_front is not None else np.zeros(len(v))
 
         # step k → k+1 (1 s): mid-step speed for the resistive terms, exact kinetic-energy change
         vm = np.empty_like(v); vm[:-1] = 0.5 * (v[:-1] + v[1:]); vm[-1] = v[-1]
         hw = np.empty_like(headwind); hw[:-1] = 0.5 * (headwind[:-1] + headwind[1:]); hw[-1] = headwind[-1]
         va = vm + hw
-        P_aero = 0.5 * rho * p.cda * va * np.abs(va) * vm
+        P_aero = 0.5 * inp.rho * p.cda * va * np.abs(va) * vm
         P_roll = p.crr * p.mass_kg * G0 * vm
-        dKE = np.zeros(len(grid)); dKE[:-1] = 0.5 * p.m_eff * (v[1:] ** 2 - v[:-1] ** 2)
-        net = p.eta * P - P_aero - P_roll                        # W, per 1 s step
+        dKE = np.zeros(len(v)); dKE[:-1] = 0.5 * p.m_eff * (v[1:] ** 2 - v[:-1] ** 2)
+        net = p.eta * inp.P - P_aero - P_roll                    # W, per 1 s step
         mg = p.mass_kg * G0
         h0 = alt[np.flatnonzero(np.isfinite(alt))[0]] if np.isfinite(alt).any() else 0.0
         dh = (net - P_brake - dKE) / mg
@@ -270,10 +279,110 @@ class ChungAnalysis:
         ve_nb = h0 + np.concatenate([[0.0], np.cumsum(dh_nb[:-1])])
 
         frame = pd.DataFrame({
-            "t_s": grid, "speed_ms": v, "power_W": P, "alt_m": alt, "heading_deg": hdg,
-            "wind_ms": w["wind_ms"].to_numpy(), "wind_from_deg": w["wind_from_deg"].to_numpy(),
-            "headwind_ms": headwind, "v_air_ms": v + headwind, "rho": rho, "temp_C": T, "p_hPa": p_Pa / 100,
-            "P_aero": P_aero, "P_roll": P_roll, "P_brake": P_brake,
+            "t_s": inp.grid, "speed_ms": v, "power_W": inp.P, "alt_m": alt, "heading_deg": inp.hdg,
+            "wind_ms": inp.wind_ms, "wind_from_deg": inp.wind_from_deg,
+            "headwind_ms": headwind, "v_air_ms": v + headwind, "rho": inp.rho, "temp_C": inp.temp_C,
+            "p_hPa": inp.p_Pa / 100, "P_aero": P_aero, "P_roll": P_roll, "P_brake": P_brake,
             "ve_m": ve, "ve_nobrake_m": ve_nb, "err_m": ve - alt, "err_nobrake_m": ve_nb - alt,
         })
-        return ChungResult(frame, p, weather.source)
+        return ChungResult(frame, p, inp.source)
+
+    def run(self, *args, **kwargs) -> ChungResult:
+        """prepare(...) then evaluate with self.params; same arguments as prepare."""
+        return self.evaluate(self.prepare(*args, **kwargs), self.params)
+
+    def fit(self, inp: ChungInputs, free, bounds: dict | None = None) -> ChungFit:
+        """Least-squares fit of the parameters named in `free` (keys of FIT_PARAMS); the others stay at
+        self.params. Minimises Σ(VE − measured elevation)² over the samples with an elevation, with VE
+        starting at the measured elevation (bounded trust-region reflective, scipy least_squares).
+        The braking factor is fitted as its reciprocal (braking gain), which enters VE linearly."""
+        from scipy.optimize import least_squares
+
+        p0 = self.params
+        free = [k for k in FIT_PARAMS if k in set(free)]
+        if inp.q_front is None or not inp.q_front.any():
+            free = [k for k in free if k != "front_share"]          # nothing to scale
+        if not inp.P.any():
+            free = [k for k in free if k != "eta"]                  # no power meter
+        ok = np.isfinite(inp.alt)
+        before = self.evaluate(inp, p0)
+        if not free:
+            raise ValueError("Nothing to fit: untick at least one parameter (with data it can be fitted from).")
+        if ok.sum() < len(free) + 10:
+            raise ValueError("Not enough elevation samples in the region to fit.")
+        bounds = {**FIT_PARAMS, **(bounds or {})}
+
+        def to_x(k, val):
+            return 1.0 / val if k == "front_share" else val
+
+        def params_at(x) -> AeroParams:
+            vals = {k: float(1.0 / max(xi, 1e-12) if k == "front_share" else xi) for k, xi in zip(free, x)}
+            return replace(p0, **vals)
+
+        lo = np.array([to_x(k, bounds[k][1]) if k == "front_share" else bounds[k][0] for k in free])
+        hi = np.array([to_x(k, bounds[k][0]) if k == "front_share" else bounds[k][1] for k in free])
+        x0 = np.clip([to_x(k, getattr(p0, k)) for k in free], lo, hi)
+        scale = np.array([FIT_SCALE[k] for k in free])
+
+        def resid(x):
+            return self.evaluate(inp, params_at(x)).frame["err_m"].to_numpy()[ok]
+
+        sol = least_squares(resid, x0, bounds=(lo, hi), x_scale=scale, method="trf", diff_step=1e-6)
+        p_fit = params_at(sol.x)
+        after = self.evaluate(inp, p_fit)
+
+        # standard errors from the Jacobian (white-noise assumption – optimistic, VE errors are correlated)
+        n, k = int(ok.sum()), len(free)
+        s2 = float(sol.fun @ sol.fun) / max(n - k, 1)
+        try:
+            cov = np.linalg.inv(sol.jac.T @ sol.jac) * s2
+            se_x = np.sqrt(np.clip(np.diag(cov), 0, None))
+            sd = np.sqrt(np.outer(np.diag(cov), np.diag(cov)))
+            corr = pd.DataFrame(np.where(sd > 0, cov / np.where(sd > 0, sd, 1), np.nan), index=free, columns=free)
+        except np.linalg.LinAlgError:
+            se_x, corr = np.full(k, np.inf), None
+        se = {}
+        for kname, xi, sxi in zip(free, sol.x, se_x):
+            se[kname] = float(sxi / xi ** 2) if kname == "front_share" else float(sxi)   # d(1/g) = dg/g²
+        near = lambda a, b: abs(a - b) <= 1e-6 * max(abs(b), 1e-3)
+        at_bound = [kname for kname, xi, l, h in zip(free, sol.x, lo, hi) if near(xi, l) or near(xi, h)]
+        return ChungFit(p_fit, tuple(free), se, corr, before, after, n, bool(sol.success), str(sol.message),
+                        at_bound)
+
+
+# fit bounds (natural units; the app's input ranges) and typical scales
+FIT_PARAMS = {"cda": (0.05, 1.5), "crr": (0.0005, 0.03), "eta": (0.85, 1.0), "inertia_kg": (0.0, 5.0),
+              "wind_factor": (0.0, 1.5), "front_share": (1e-6, 1e6)}
+FIT_SCALE = {"cda": 0.05, "crr": 0.002, "eta": 0.02, "inertia_kg": 0.5, "wind_factor": 0.2, "front_share": 0.5}
+
+
+@dataclass
+class ChungInputs:
+    """Ride data and weather on the 1 s grid – everything the virtual elevation needs except AeroParams."""
+    grid: np.ndarray
+    v: np.ndarray
+    P: np.ndarray
+    alt: np.ndarray
+    hdg: np.ndarray
+    wind_ms: np.ndarray
+    wind_from_deg: np.ndarray
+    hw10: np.ndarray            # headwind from the 10 m wind (before the wind factor), m/s
+    rho: np.ndarray
+    temp_C: np.ndarray
+    p_Pa: np.ndarray
+    q_front: np.ndarray | None  # Q_brake into the front disc, W
+    source: str
+
+
+@dataclass
+class ChungFit:
+    params: AeroParams          # fitted (free) + fixed values
+    free: tuple
+    se: dict                    # standard error of each free parameter (optimistic: assumes white residuals)
+    corr: pd.DataFrame | None   # correlation of the free parameters
+    before: ChungResult
+    after: ChungResult
+    n: int
+    success: bool
+    message: str
+    at_bound: list

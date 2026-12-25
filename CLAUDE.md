@@ -68,7 +68,7 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   (`disc_share` ≈ 0.7 for a front disc on a hard stop). Peak powers are smeared ~5–10 s; energies are robust.
 * The repo's `sample_ride.fit` has an almost lag-free disc trace (calibration puts the sensor at ~1 mm).
 
-### `aero` (CdA/Crr by virtual elevation – user-chosen values, **no fitting**)
+### `aero` (CdA/Crr by virtual elevation – user-chosen values, or least-squares fit of the unfixed ones)
 * dh = [η·P − ½ρCdA·v_air|v_air|·v − Crr·m·g·v − P_brake]·dt − ½m_eff·Δ(v²), all ÷ m·g; VE starts at the
   measured altitude at the region start. Mid-step speeds, exact kinetic-energy change (works at v = 0).
 * P_brake = brakeheat `q_W` (front disc) ÷ `front_share` (labelled **Fudge factor** in the app, 1e-6 – 1e6,
@@ -78,7 +78,15 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   `historical-forecast-api` (2022+, high-res) with ERA5 `archive-api` fallback; or `Weather.manual`.
 * ρ: moist air from T (ambient sensor or weather), RH, surface pressure corrected from the weather grid
   elevation (`Elevation()`, e.g. 342 m vs ride 120 m) to the ride altitude.
+* `ChungAnalysis.prepare(...)` → `ChungInputs` (1 s grid, weather, ρ, 10 m headwind, front Q) once;
+  `evaluate(inputs, params)` → `ChungResult`; `run` = both. `fit(inputs, free)`: scipy `least_squares` (trf,
+  bounds `FIT_PARAMS` = the app's input ranges) on VE − altitude; `front_share` is fitted as its reciprocal
+  (linear in VE); drops `front_share` without braking data and `eta` without power. Returns `ChungFit` (params,
+  se from the Jacobian – optimistic, residuals correlated –, corr, before/after, at_bound).
 * Synthetic loop test: true params → VE RMS 0.3 m; CdA ±10 % → ±30 m drift; no braking → +13 m drift.
+  Fit from CdA 0.25: CdA alone → 0.320 (true 0.32); CdA+Crr → 0.315 / 0.0053 (true 0.005; correlation
+  −0.9999 on that narrow speed range). `sample_ride.fit`'s power isn't physically consistent – fits there are
+  meaningless (VE RMS 20–40 m).
 
 ### `streamlit_app.py` structure
 * `Settings` (dataclass) – sidebar values.
@@ -96,7 +104,8 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   `_estimate_brake_heat`, region slice for plots/metrics/events.
 * `AeroSection` – sidebar inputs (`ae_*` keys; mass is the shared sidebar `mass_kg`), weather via cached
   `_fetch_weather`, Chung on the selected region using the braking result returned by
-  `BrakeEnergySection.render()`.
+  `BrakeEnergySection.render()`. Fit: `ae_fix_<param>` checkboxes, *Fit* / *Undo fit* buttons whose callbacks
+  write the `ae_*` inputs (`ae_fit_prev` for undo, `ae_fit_out` = summary shown under the buttons).
 * `MapHoverLink` – hovering any time-series chart moves a marker on the route map. Hover events never
   reach Python, so it's `map_hover_link.js` as an **`st.components.v2`** component (runs in the page, no
   iframe; registered once via `st.cache_resource`). Charts opt in with `layout.meta.ride_link` =

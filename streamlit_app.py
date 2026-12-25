@@ -19,7 +19,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from aero import AeroParams, ChungAnalysis, ChungResult, Weather
+from aero import FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResult, Weather
 from brakeheat import MATERIALS, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
 from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride
@@ -670,8 +670,8 @@ def _fetch_weather(lat: float, lon: float, t_start: str, t_end: str, source: str
 
 
 class AeroSection:
-    """Chung virtual elevation with the user's CdA and Crr (no fitting), wind and air density from
-    Open-Meteo, and the braking power from the inverse heat model."""
+    """Chung virtual elevation with the user's CdA and Crr – or a least-squares fit of the parameters not
+    ticked as fixed – with wind and air density from Open-Meteo and braking power from the inverse heat model."""
 
     P = "ae_"
     D = AeroParams()
@@ -749,16 +749,105 @@ class AeroSection:
             m[3].number_input("Humidity (%)", 0.0, 100.0, step=1.0, key=P + "m_rh")
             m[4].number_input("Sea-level pressure (hPa)", 900.0, 1100.0, step=0.5, key=P + "m_p")
 
-    def analyse(self, weather: Weather) -> ChungResult:
+    def prepare(self, weather: Weather) -> ChungInputs:
         s, r = self.app.settings, self.app.ride
         w = r.window("time", self.app.region.t_range, s.disc_offset, s.amb_offset)
         amb = w["amb_C"].to_numpy() if self._get("temp_from") == "sensor" else None
         b = self.brake
-        return ChungAnalysis(self.params()).run(
+        return ChungAnalysis(self.params()).prepare(
             r.df["timestamp"].iloc[0], (w["t_min"] * 60).to_numpy(), w["speed"].to_numpy(), w["power"].to_numpy(),
             w["altitude"].to_numpy(), w["lat"].to_numpy(), w["lon"].to_numpy(), weather,
             None if b is None else b.frame["t_s"].to_numpy(), None if b is None else b.frame["q_W"].to_numpy(),
             amb)
+
+    def analyse(self, weather: Weather) -> ChungResult:
+        return ChungAnalysis.evaluate(self.prepare(weather), self.params())
+
+    # ------------------------------------------------------------------ least-squares fit
+    FIT_LABELS = {"cda": ("CdA", "%.4f"), "crr": ("Crr", "%.5f"), "eta": ("Drivetrain η", "%.4f"),
+                  "inertia_kg": ("Wheel inertia", "%.3f"), "wind_factor": ("Wind factor", "%.3f"),
+                  "front_share": ("Fudge factor", "%.4g")}
+    FIT_FIXED_DEFAULT = {"cda": False, "crr": False, "eta": True, "inertia_kg": True, "wind_factor": True,
+                         "front_share": True}
+
+    def _fit(self):
+        """Fit button callback: fit the unticked parameters and write them into the sidebar inputs."""
+        P = self.P
+        free = [k for k in FIT_PARAMS if not st.session_state[P + "fix_" + k]]
+        try:
+            fit = ChungAnalysis(self.params()).fit(self.prepare(self.weather()), free)
+        except Exception as e:
+            st.session_state[P + "fit_out"] = {"error": str(e)}
+            return
+        st.session_state[P + "fit_prev"] = {k: st.session_state[P + k] for k in FIT_PARAMS}
+        rows = []
+        for k in fit.free:
+            lo, hi = FIT_PARAMS[k]
+            val = float(np.clip(getattr(fit.params, k), lo, hi))
+            rows.append({"Parameter": self.FIT_LABELS[k][0], "Before": float(st.session_state[P + k]),
+                         "Fitted": val, "± (1σ)": fit.se.get(k, np.nan),
+                         "Note": "at its limit" if k in fit.at_bound else ""})
+            st.session_state[P + k] = val
+        strong = []
+        if fit.corr is not None:
+            for i, a in enumerate(fit.free):
+                for b in fit.free[i + 1:]:
+                    if abs(fit.corr.loc[a, b]) > 0.95:
+                        strong.append(f"{self.FIT_LABELS[a][0]} / {self.FIT_LABELS[b][0]} "
+                                      f"({fit.corr.loc[a, b]:+.3f})")
+        st.session_state[P + "fit_out"] = {
+            "rows": rows, "rms": (fit.before.rms_m, fit.after.rms_m), "n": fit.n, "success": fit.success,
+            "message": fit.message, "strong": strong, "region": self.app.region.t_range,
+            "skipped": [self.FIT_LABELS[k][0] for k in free if k not in fit.free]}
+
+    def _undo_fit(self):
+        prev = st.session_state.pop(self.P + "fit_prev", None)
+        if prev:
+            for k, v in prev.items():
+                st.session_state[self.P + k] = v
+        st.session_state.pop(self.P + "fit_out", None)
+
+    def fit_controls(self):
+        P = self.P
+        for k, v in self.FIT_FIXED_DEFAULT.items():
+            st.session_state.setdefault(P + "fix_" + k, v)
+        st.markdown("**Least-squares fit** – tick the values you know; *Fit* finds the rest by minimising the "
+                    "RMS of VE − measured elevation over the selected region and puts them in the sidebar.")
+        cols = st.columns(len(FIT_PARAMS))
+        for c, k in zip(cols, FIT_PARAMS):
+            label, fmt = self.FIT_LABELS[k]
+            c.checkbox(f"Fix {label}", key=P + "fix_" + k, help=f"Current value {fmt % self._get(k)}")
+        b = st.columns([1, 1, 4])
+        b[0].button("Fit", type="primary", on_click=self._fit, width="stretch")
+        b[1].button("Undo fit", on_click=self._undo_fit, disabled=P + "fit_prev" not in st.session_state,
+                    width="stretch")
+        out = st.session_state.get(P + "fit_out")
+        if not out:
+            return
+        if "error" in out:
+            st.error(f"Fit failed: {out['error']}")
+            return
+        r0, r1 = out["rms"]
+        t0, t1 = out["region"]
+        here = np.allclose(out["region"], self.app.region.t_range)
+        msg = (f"VE error (RMS) {r0:.2f} m → **{r1:.2f} m** over {out['n']} s "
+               f"(region {t0:.1f}–{t1:.1f} min{'' if here else ' – not the current selection'}).")
+        (st.success if out["success"] else st.warning)(msg if out["success"] else f"{msg} {out['message']}")
+        st.dataframe(pd.DataFrame(out["rows"]), hide_index=True,
+                     column_config={c: st.column_config.NumberColumn(format="%.5g")
+                                    for c in ("Before", "Fitted", "± (1σ)")})
+        st.caption("± is from the fit's Jacobian assuming independent errors each second; VE errors are "
+                   "strongly correlated in time, so the real uncertainty is larger. Compare fits on different "
+                   "laps or rides to judge it.")
+        if any(r["Note"] for r in out["rows"]):
+            st.warning("A fitted value stopped at its limit – the data can't pin it down, or something else "
+                       "(e.g. braking, wind, altitude) is off. Consider fixing it.")
+        if out["strong"]:
+            st.info("Strongly correlated (they trade off against each other, so individually poorly determined): "
+                    + "; ".join(out["strong"]) + ". A region with a wider range of speeds helps separate CdA "
+                    "from Crr.")
+        if out["skipped"]:
+            st.caption("Not fitted (no data to fit it from): " + ", ".join(out["skipped"]) + ".")
 
     # ------------------------------------------------------------------ output
     def figure(self, f: pd.DataFrame) -> go.Figure:
@@ -818,6 +907,7 @@ class AeroSection:
         except Exception as e:
             st.error(f"Virtual-elevation analysis failed: {e}")
             return
+        self.fit_controls()
         f = res.frame
         m = st.columns(5)
         m[0].metric("VE error (RMS)", f"{res.rms_m:.2f} m", f"braking ignored {res.rms_nobrake_m:.2f} m",

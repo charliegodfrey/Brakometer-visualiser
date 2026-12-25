@@ -61,9 +61,15 @@ squares; braking heat is forced to zero whenever the bike is stationary.
 Needs a power meter. Sidebar → *6 · Aerodynamics (Chung)*: enter CdA, Crr, drivetrain efficiency, wheel
 inertia, wind factor (wind at rider height ÷ 10 m wind) and the **fudge factor** (braking power = Q_brake ÷
 fudge factor; start from the front disc's share of braking, ≈ 0.7); rider + bike
-mass is in section 5. Nothing is fitted – the app rebuilds the road profile from the power balance with your
-values, and you adjust them until the **virtual elevation** follows the measured elevation (on a lap, until it
-ends where it started). Rising away means CdA/Crr are too low; sinking means too high.
+mass is in section 5. The app rebuilds the road profile from the power balance with your values; adjust them
+until the **virtual elevation** follows the measured elevation (on a lap, until it ends where it started).
+Rising away means CdA/Crr are too low; sinking means too high.
+
+Or let it fit them: in the section, tick **Fix** for every value you know (by default η, wheel inertia, wind
+factor and fudge factor are fixed), select a region and press **Fit**. The unticked values are found by bounded
+least squares (minimum RMS of VE − measured elevation) and written into the sidebar; *Undo fit* restores the
+previous values. The table gives ±1σ (optimistic – VE errors are correlated in time), and warns when a value
+stops at its limit or two values trade off (CdA and Crr do on rides with little speed variation).
 
 Wind, temperature, humidity and pressure come from Open-Meteo for the ride's time and mean position (rounded
 to ~1 km before sending); choose *Manual* to enter them yourself, e.g. offline. Braking power from the disc
