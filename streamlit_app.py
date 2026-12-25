@@ -334,7 +334,7 @@ def _estimate_brake_heat(t_s: np.ndarray, v_ms: np.ndarray, disc_C: np.ndarray, 
 
 class BrakeEnergySection:
     """Energy into the disc from the inverse heat model (brakeheat.py): model settings, the
-    recovered Q_brake(t), braking events and a check of the model's lag.
+    recovered Q_brake(t) and braking events.
     The inversion runs on the whole ride (cached), so zooming only re-slices the result."""
 
     P = "bh_"                                     # session-state key prefix
@@ -552,20 +552,6 @@ class BrakeEnergySection:
         fig.update_xaxes(title_text=AXES[s.x], row=3, col=1)
         return fig
 
-    def response_figure(self, model: DiscModel) -> go.Figure:
-        fig = go.Figure()
-        for v, dash in ((0, "dot"), (15, "dash"), (30, "solid")):
-            r = model.pulse_response(v, energy_J=3000, pulse_s=3, duration_s=300, dt=0.5)
-            lag = r["t_s"].iloc[int(r["sensor_K"].values.argmax())]
-            fig.add_trace(go.Scatter(x=r["t_s"], y=r["sensor_K"], name=f"sensor, {v} km/h (peak {lag:.0f} s)",
-                                     line=dict(color=DISC_COLOUR, dash=dash)))
-            fig.add_trace(go.Scatter(x=r["t_s"], y=r["ring_K"], name=f"track, {v} km/h",
-                                     line=dict(color=RING_COLOUR, dash=dash, width=1)))
-        fig.update_layout(height=340, template="plotly_white", margin=dict(l=60, r=20, t=40, b=40),
-                          title="Response to a 3 kJ, 3 s brake at constant speed",
-                          xaxis_title="Time after braking (s)", yaxis_title="Rise above ambient (K)")
-        return fig
-
     def compute(self) -> tuple[BrakeHeatResult | None, str | None]:
         """The whole-ride inversion with the current settings (cached): (result, error message)."""
         if not self.app.ride.df["disc_raw"].notna().sum() > 10:
@@ -586,7 +572,6 @@ class BrakeEnergySection:
             st.info("This ride has no disc temperatures.")
             return None
         self.controls()
-        model = self.model()
         if res is None and error is None:
             res, error = self.compute()
         if res is None:
@@ -642,16 +627,6 @@ class BrakeEnergySection:
             })
         else:
             st.caption("No braking above the threshold in this region.")
-
-        with st.expander("Model check: lag and cooling"):
-            c = st.columns([3, 2])
-            c[0].plotly_chart(self.response_figure(model), key="brake_response", config={"displaylogo": False})
-            v = np.linspace(0, 60, 61)
-            hf = go.Figure(go.Scatter(x=v, y=model.cooling.h(v / 3.6), line=dict(color=SPEED_COLOUR)))
-            hf.update_layout(height=340, template="plotly_white", margin=dict(l=60, r=20, t=40, b=40),
-                             title="Cooling coefficient h(v)", xaxis_title="Speed (km/h)",
-                             yaxis_title="h (W/m²K)", yaxis_rangemode="tozero")
-            c[1].plotly_chart(hf, key="brake_h", config={"displaylogo": False})
 
         cols = ["t_s", "speed_ms", "h_W_m2K", "amb_C", "sensor_C", "fit_C", "ring_C", "q_W", "energy_kJ"]
         st.download_button("Download Q_brake for this region (CSV)", f[cols].to_csv(index=False),
