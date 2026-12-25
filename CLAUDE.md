@@ -27,7 +27,7 @@ PT100 / TMP007 ──► ESP32 ──BLE notify 1 Hz──► Connect IQ data fi
 | `aero.py` | Chung virtual elevation: `Weather` (Open-Meteo via `openmeteo-requests`), `air_density`, `AeroParams`, `ChungAnalysis` |
 | `brakeheat.py` | Inverse heat model: `DiscModel`, `Cooling`, `BrakeHeatEstimator` → Q_brake(t) into the disc |
 | `streamlit_app.py` | Streamlit app built on `Ride` (+ `BrakeEnergySection` using `brakeheat`) |
-| `map_hover_link.js` | Browser-side chart → map hover marker (mounted by `MapHoverLink`) |
+| `map_hover_link.js` | Browser-side chart → map hover marker, and keeps chart zoom across reruns (mounted by `MapHoverLink`) |
 | `garmin_api.py` | `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file |
 | `ride_temperatures.ipynb` | Jupyter version (`ride.explore()` with ipywidgets) |
 | `sample_ride.fit` | **Synthetic** ride (known physics, no personal data) for testing |
@@ -112,6 +112,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   `"series"` / `"map"`; the tile-free map also sets `meta.xy_unit_m`. Uses Plotly internals:
   `_fullLayout.map._subplot.map.project()` (MapLibre) and axis `l2p`/`_offset`. Clock-axis hover x is a
   UTC wall-time string. Verified in headless Edge (Playwright) for all axes and both map modes.
+* Chart zoom across reruns: `st.plotly_chart`'s element id hashes the figure spec, so any data change
+  (new CdA, h_still…) **mounts a new chart** and `uirevision` can't keep the zoom. Instead charts set
+  `layout.meta.zoom_id` (`RideTempApp.zoom_id(chart)` = chart|ride|region.version|x axis); the JS saves the x
+  ranges on `plotly_relayout`, and on a new chart with the same id calls `window.Plotly.relayout` with them
+  plus each y axis fitted to the visible points (`calcdata`). Double-click forgets it. The component is now
+  mounted whenever a ride is shown (route data empty without a map). Verified in headless Edge.
 * Layout: with *Keep map beside the charts* (default) the page below the region controls is
   `st.columns([3, 2])`; the map sits in `container(key="sticky_map")` and CSS makes that **column**
   `position: sticky` (`:has(.st-key-sticky_map)`, wide screens only, ≥ 900 px). `Ride.map(width_px=…)` sets the

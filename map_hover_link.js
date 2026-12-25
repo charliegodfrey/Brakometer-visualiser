@@ -7,10 +7,17 @@
 //     (minutes, km, or UTC epoch ms for the clock axis), sorted
 //   * tile map: MapLibre's map.project([lon, lat]); tile-free map: the x/y axes' l2p, with
 //     layout.meta.xy_unit_m (1 for metres, 1000 for km) to convert east/north metres
+//
+// It also keeps each chart's zoom: Streamlit mounts a brand-new chart whenever the figure changes (e.g. a
+// new CdA), so Plotly's uirevision can't help. Charts with layout.meta.zoom_id have their x range saved on
+// every zoom/pan; a redrawn chart with the same zoom_id gets that x range back, with each y axis fitted
+// to the data now visible. Double-click (autorange) forgets it. Python changes the id for a new region.
 // Everything here is display only: nothing is sent back to Python.
 
 export default function (component) {
   const S = (window.__rideMapLink = window.__rideMapLink || { bound: new WeakSet(), timer: null });
+  S.zoom = S.zoom || {};                                      // zoom_id → {xaxis: [lo, hi], xaxis2: …}
+  S.zoomBound = S.zoomBound || new WeakSet();
   S.data = component.data;
 
   const plots = () => Array.from(document.querySelectorAll(".js-plotly-plot"));
@@ -93,9 +100,71 @@ export default function (component) {
     el.style.display = "block";
   }
 
+  // ---------------------------------------------------------------- keep zoom across redraws
+  const zoomId = (gd) => gd.layout && gd.layout.meta && gd.layout.meta.zoom_id;
+  const axisName = (id) => (id[0] === "x" ? "xaxis" : "yaxis") + id.slice(1);   // "x2" → "xaxis2"
+
+  function onRelayout(gd, ev) {
+    const id = zoomId(gd);
+    if (!id || !ev || gd.__rideRestoring) return;
+    const keys = Object.keys(ev);
+    if (keys.some((k) => /^xaxis\d*\.autorange$/.test(k) && ev[k])) { delete S.zoom[id]; return; }
+    if (!keys.some((k) => /^xaxis\d*\.range/.test(k))) return;          // y-only zoom, legend clicks, …
+    const fl = gd._fullLayout, xs = {};
+    for (const name of Object.keys(fl)) {
+      if (/^xaxis\d*$/.test(name) && fl[name] && fl[name].range) xs[name] = fl[name].range.slice();
+    }
+    S.zoom[id] = xs;
+  }
+
+  function fitY(gd, xs) {
+    // y range of every y axis from the points inside the restored x range (Plotly's autorange would use all)
+    const fl = gd._fullLayout, ext = {};
+    (gd._fullData || []).forEach((fd, i) => {
+      const cd = gd.calcdata && gd.calcdata[i];
+      if (fd.visible !== true || !cd || !fd.xaxis || !fd.yaxis) return;
+      const xn = axisName(fd.xaxis), yn = axisName(fd.yaxis), xa = fl[xn];
+      if (!xs[xn] || !xa) return;
+      const lo = xa.r2l(xs[xn][0]), hi = xa.r2l(xs[xn][1]);
+      const e = (ext[yn] = ext[yn] || [Infinity, -Infinity]);
+      for (const pt of cd) {
+        if (pt.x >= Math.min(lo, hi) && pt.x <= Math.max(lo, hi) && isFinite(pt.y)) {
+          if (pt.y < e[0]) e[0] = pt.y;
+          if (pt.y > e[1]) e[1] = pt.y;
+        }
+      }
+      if (fd.fill === "tozeroy") { e[0] = Math.min(e[0], 0); e[1] = Math.max(e[1], 0); }
+    });
+    const upd = {};
+    for (const [yn, e] of Object.entries(ext)) {
+      const ya = fl[yn];
+      if (!ya || ya.type !== "linear" || !(e[1] >= e[0])) continue;
+      let [a, b] = e;
+      if (ya.rangemode === "tozero") { a = Math.min(a, 0); b = Math.max(b, 0); }
+      const pad = b > a ? 0.05 * (b - a) : 1;
+      upd[yn + ".range"] = [ya.rangemode === "tozero" && a === 0 ? 0 : a - pad, b + pad];
+    }
+    return upd;
+  }
+
+  function restoreZoom(gd) {
+    const xs = S.zoom[zoomId(gd)];
+    if (!xs || !window.Plotly || !window.Plotly.relayout) return;
+    const upd = {};
+    for (const [name, r] of Object.entries(xs)) if (gd._fullLayout[name]) upd[name + ".range"] = r.slice();
+    Object.assign(upd, fitY(gd, xs));
+    gd.__rideRestoring = true;
+    Promise.resolve(window.Plotly.relayout(gd, upd)).catch(() => {}).finally(() => { gd.__rideRestoring = false; });
+  }
+
   // ---------------------------------------------------------------- bind charts (they are redrawn on reruns)
   function bind() {
     for (const gd of plots()) {
+      if (zoomId(gd) && !S.zoomBound.has(gd) && typeof gd.on === "function" && gd._fullLayout && gd.calcdata) {
+        S.zoomBound.add(gd);
+        gd.on("plotly_relayout", (ev) => { try { onRelayout(gd, ev); } catch (e) { /* display only */ } });
+        try { restoreZoom(gd); } catch (e) { /* display only */ }
+      }
       if (role(gd) !== "series" || S.bound.has(gd) || typeof gd.on !== "function") continue;
       S.bound.add(gd);
       gd.on("plotly_hover", (ev) => { try { show(ev); } catch (e) { hide(); } });
@@ -103,5 +172,5 @@ export default function (component) {
     }
   }
   bind();
-  if (!S.timer) S.timer = setInterval(bind, 800);
+  if (!S.timer) S.timer = setInterval(bind, 200);
 }

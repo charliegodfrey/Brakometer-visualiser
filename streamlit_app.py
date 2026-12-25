@@ -599,7 +599,7 @@ class BrakeEnergySection:
                          "often cooling too slow/fast or the wrong lag: try Calibrate.")
         m[4].metric("Sensor lag", f"{res.lag_s:.0f} s", "at median speed", delta_color="off")
 
-        st.plotly_chart(self.figure(f).update_layout(meta=dict(ride_link="series")),
+        st.plotly_chart(self.figure(f).update_layout(meta=dict(ride_link="series", zoom_id=app.zoom_id("brake"))),
                         key=f"brake_{app.region.version}", config={"displaylogo": False})
         if t1 * 60 > res.frame["t_s"].iloc[-1] - 2 * res.lag_s:
             st.caption("⚠ The last ~lag seconds of the ride have no later measurements to pin down Q_brake; "
@@ -904,7 +904,7 @@ class AeroSection:
         m[4].metric("Mean headwind (rider)", f"{f['headwind_ms'].mean():+.2f} m/s",
                     f"wind factor {res.params.wind_factor:.2f}", delta_color="off")
 
-        st.plotly_chart(self.figure(f).update_layout(meta=dict(ride_link="series")),
+        st.plotly_chart(self.figure(f).update_layout(meta=dict(ride_link="series", zoom_id=app.zoom_id("aero"))),
                         key=f"aero_{app.region.version}", config={"displaylogo": False})
 
         c = st.columns([2, 3])
@@ -926,14 +926,15 @@ class AeroSection:
 
 # ====================================================================== chart → map hover link
 class MapHoverLink:
-    """Moves a marker along the route map as the cursor moves along any time-series chart.
-    Hover events never reach Python, so this is done in the browser (map_hover_link.js, mounted as an
-    st.components.v2 component). Charts take part via layout.meta: ride_link = "series" or "map"."""
+    """Moves a marker along the route map as the cursor moves along any time-series chart, and keeps
+    each chart's zoom across reruns. Hover and zoom events never reach Python, so this is done in the
+    browser (map_hover_link.js, mounted as an st.components.v2 component). Charts take part via
+    layout.meta: ride_link = "series" or "map"; zoom_id (see RideTempApp.zoom_id)."""
 
     MAX_POINTS = 5000
 
-    def __init__(self, ride: Ride, x: str):
-        self.ride, self.x = ride, x
+    def __init__(self, ride: Ride, x: str, with_route: bool = True):
+        self.ride, self.x, self.with_route = ride, x, with_route
 
     @staticmethod
     @st.cache_resource
@@ -944,6 +945,8 @@ class MapHoverLink:
 
     def payload(self) -> dict:
         """The route with x on the charts' axis: minutes, km, or UTC epoch ms (clock)."""
+        if not self.with_route:
+            return {"mode": self.x, "x": [], "lat": [], "lon": [], "east_m": [], "north_m": []}
         d = self.ride.df.dropna(subset=["lat", "lon"])
         if self.x == "distance":
             xv = np.maximum.accumulate(d["dist_km"].ffill().fillna(0).to_numpy())
@@ -1268,6 +1271,12 @@ class RideTempApp:
         self._apply_points(frame["t_min"].iloc[idx])
 
     # ------------------------------------------------------------------ charts
+    def zoom_id(self, chart: str) -> str:
+        """layout.meta.zoom_id: Streamlit redraws a chart from scratch whenever its data change (e.g. a new
+        CdA), which loses the user's zoom. map_hover_link.js remembers the zoom of each zoom_id and puts it
+        back on the redrawn chart. A new region, ride or x axis gives a new id, so the zoom resets then."""
+        return f"{chart}|{self.ride.name}|{self.region.version}|{self.settings.x}"
+
     def trace_section(self):
         s, r = self.settings, self.ride
         # exactly the rows Ride.plot draws, so point_index maps back to the right sample
@@ -1276,7 +1285,7 @@ class RideTempApp:
                      disc_offset=s.disc_offset, amb_offset=s.amb_offset, power_smooth_s=s.power_avg,
                      elevation=s.elevation, height=480, show=False)
         fig.update_layout(dragmode="select", selectdirection="h", title=None,
-                          margin=dict(t=20), meta=dict(ride_link="series"))
+                          margin=dict(t=20), meta=dict(ride_link="series", zoom_id=self.zoom_id("trace")))
         key = f"trace_{self.region.version}"
         st.plotly_chart(fig, key=key, on_select=lambda: self.on_trace_select(key, window),
                         selection_mode=("box",), config={"displaylogo": False})
@@ -1369,8 +1378,8 @@ class RideTempApp:
         else:
             self.content_sections()
             self.map_section()
-        if self.settings.show_map and self.ride.has_gps:
-            MapHoverLink(self.ride, self.settings.x).mount()
+        # also keeps each chart's zoom when Streamlit redraws it (see zoom_id)
+        MapHoverLink(self.ride, self.settings.x, with_route=self.settings.show_map and self.ride.has_gps).mount()
 
 
 if __name__ == "__main__":
