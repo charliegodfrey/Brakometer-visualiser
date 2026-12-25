@@ -38,7 +38,7 @@ class Settings:
     speed: bool = True
     power: bool = True
     elevation: bool = True
-    power_avg: int = 1
+    power_avg: int = 1               # power smoothing (s); no longer a sidebar control
     disc_offset: float = 0.0
     amb_offset: float = 0.0
     show_map: bool = True
@@ -599,8 +599,14 @@ class BrakeEnergySection:
                          "often cooling too slow/fast or the wrong lag: try Calibrate.")
         m[4].metric("Sensor lag", f"{res.lag_s:.0f} s", "at median speed", delta_color="off")
 
-        st.plotly_chart(self.figure(f).update_layout(meta=dict(ride_link="series", zoom_id=app.zoom_id("brake"))),
-                        key=f"brake_{app.region.version}", config={"displaylogo": False})
+        # this is the page's first chart: drag across it to select a region (like the map)
+        fig = self.figure(f).update_layout(meta=dict(ride_link="series", zoom_id=app.zoom_id("brake")),
+                                           dragmode="select", selectdirection="h")
+        key = f"brake_{app.region.version}"
+        st.plotly_chart(fig, key=key, on_select=lambda: app.on_trace_select(key), selection_mode=("box",),
+                        config={"displaylogo": False})
+        st.caption("Drag across the chart to zoom the whole page to that region; use the toolbar's zoom to "
+                   "look closer without changing the region.")
         if t1 * 60 > res.frame["t_s"].iloc[-1] - 2 * res.lag_s:
             st.caption("⚠ The last ~lag seconds of the ride have no later measurements to pin down Q_brake; "
                        "braking right at the end is under-estimated.")
@@ -1140,7 +1146,6 @@ class RideTempApp:
                               help="From a power meter, when the ride has one. Shown on both charts.")
         s.elevation = c3.checkbox("Elevation", value=r.has_altitude, disabled=not r.has_altitude,
                                   key="show_elevation")
-        s.power_avg = sb.slider("Power smoothing (s)", 1, 60, 1, key="power_avg", disabled=not r.has_power)
 
         sb.header("3 · Sensor offsets")
         c1, c2 = sb.columns(2)
@@ -1231,7 +1236,7 @@ class RideTempApp:
                     help="Move the end one sample earlier")
         b[6].button("▶", key="end_fwd", on_click=reg.nudge, args=("end", +1), width="stretch",
                     help="Move the end one sample later")
-        st.caption("Tip: drag across the plot, or box/lasso-select points on the map, to zoom into that region. "
+        st.caption("Tip: drag across the first chart, or box/lasso-select points on the map, to zoom into that region. "
                    "◀ ▶ move the start or end by one recorded point.")
 
     # ------------------------------------------------------------------ selection handling
@@ -1244,11 +1249,12 @@ class RideTempApp:
         if len(t) >= 2:
             self.region.set(t.min(), t.max())
 
-    def on_trace_select(self, key: str, window: pd.DataFrame):
-        """Box selection on the temperature plot → zoom to its x-range."""
+    def on_trace_select(self, key: str, window: pd.DataFrame | None = None):
+        """Box selection on a time-series chart → zoom to its x-range. With `window` (the rows exactly as
+        plotted, single trace chart) the selected points are used; otherwise the box's x-range."""
         sel = st.session_state.get(key, {}).get("selection", {})
         idx = [p.get("point_index") for p in sel.get("points", []) if p.get("point_index") is not None]
-        if idx:
+        if idx and window is not None:
             idx = [i for i in idx if 0 <= i < len(window)]
             self._apply_points(window["t_min"].iloc[idx])
             return
@@ -1351,7 +1357,8 @@ class RideTempApp:
 
     def content_sections(self):
         self.stats_section()
-        self.trace_section()
+        if self.brake_res is None or not self.settings.brake:
+            self.trace_section()       # otherwise the braking chart shows the same data (and selects regions)
         brake_res = (BrakeEnergySection(self).render(self.brake_res, self.brake_err)
                      if self.settings.brake else None)
         if self.settings.aero and self.ride.has_power:

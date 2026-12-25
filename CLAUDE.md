@@ -130,6 +130,10 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   are cast to the default's type, smoothing snapped to `SMOOTHING`. A loaded `amb_const` sets `bh_amb_keep` so
   the per-ride "coolest reading" default doesn't overwrite it. Widgets these keys belong to take their defaults
   from session state (no `value=`/`index=`), otherwise Streamlit warns when a file sets them first.
+* The plain temperature chart (`trace_section`) is drawn **only when there is no braking result** (section 5
+  off, no disc data or inversion failed) – otherwise the braking chart shows the same data and is the page's
+  first chart: `dragmode="select"` + `on_select` → `on_trace_select(key)` (box x-range; `window` only for the
+  trace chart, whose point_index maps to plotted rows).
 * `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
 
 Streamlit gotchas used deliberately:

@@ -16,7 +16,7 @@ pip install -r requirements.txt
 streamlit run streamlit_app.py
 ```
 
-**Zooming in the app:** drag across the temperature plot, or box/lasso-select points on the map –
+**Zooming in the app:** drag across the first chart (the braking-energy chart, or the temperature plot when braking is off), or box/lasso-select points on the map –
 both plots zoom to that region. Use the Region slider for fine adjustment, **◀ Back** to undo and
 **Full ride** to reset. Tick *Fixed colour scale* to keep map colours comparable while zooming.
 
