@@ -39,10 +39,21 @@ ELEV_COLOUR = "#8c564b"
 def read_fit(path: str | Path | bytes) -> pd.DataFrame:
     """All 'record' messages of a FIT file as a DataFrame (one row per record), including any
     Connect IQ developer fields (e.g. ext_temp, int_temp, sensor_ok)."""
-    rows = []
+    return read_fit_messages(path)[0]
+
+
+def read_fit_messages(path: str | Path | bytes) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(records, laps). laps: one row per 'lap' message (laps the rider recorded with the lap button,
+    or auto-lap): start (UTC), elapsed_s, timer_s, distance_m."""
+    rows, laps = [], []
     src = io.BytesIO(path) if isinstance(path, (bytes, bytearray)) else str(path)
-    for msg in FitFile(src).get_messages("record"):
+    for msg in FitFile(src).get_messages(["record", "lap"]):
         v = {f.name: f.value for f in msg}
+        if msg.name == "lap":
+            if v.get("start_time") is not None and v.get("total_elapsed_time") is not None:
+                laps.append({"start": v["start_time"], "elapsed_s": v["total_elapsed_time"],
+                             "timer_s": v.get("total_timer_time"), "distance_m": v.get("total_distance")})
+            continue
         if v.get("timestamp") is None:
             continue
         row = {
@@ -71,7 +82,11 @@ def read_fit(path: str | Path | bytes) -> pd.DataFrame:
             df[c] = pd.to_numeric(df[c], errors="coerce")
     df["lat"] *= SEMICIRCLE_TO_DEG
     df["lon"] *= SEMICIRCLE_TO_DEG
-    return df
+    laps = pd.DataFrame(laps, columns=["start", "elapsed_s", "timer_s", "distance_m"])
+    if len(laps):
+        laps["start"] = pd.to_datetime(laps["start"], utc=True)
+        laps = laps.sort_values("start").reset_index(drop=True)
+    return df, laps
 
 
 def _haversine_m(lat1, lon1, lat2, lon2):
@@ -93,6 +108,7 @@ class Ride:
     amb_field: str | None = None
     disc_offset: float = 0.0
     amb_offset: float = 0.0
+    laps: pd.DataFrame | None = None     # recorded laps: start_min, end_min, distance_m (see read_fit_messages)
     _widgets: dict = field(default_factory=dict, repr=False)
 
     # ---------- construction
@@ -104,10 +120,13 @@ class Ride:
         (see `Ride.temperature_fields(path)` if yours are named differently; None to skip).
         path may also be the raw bytes of a FIT file (then give `name`).
         drop_stale: blank temperatures where the data field flagged sensor_ok == 0."""
-        raw = read_fit(path)
+        raw, laps = read_fit_messages(path)
         d = raw.copy()
         t0 = d["timestamp"].iloc[0]
         d["t_min"] = (d["timestamp"] - t0).dt.total_seconds() / 60
+        laps = pd.DataFrame({"start_min": (laps["start"] - t0).dt.total_seconds() / 60,
+                             "end_min": (laps["start"] - t0).dt.total_seconds() / 60 + laps["elapsed_s"] / 60,
+                             "distance_m": laps["distance_m"]}) if len(laps) else None
 
         # Distance: FIT distance (wheel sensor or GPS), else GPS, else integrate speed
         if d["distance"].notna().sum() > 1:
@@ -134,7 +153,8 @@ class Ride:
                 d[f"{want}_raw"] = np.nan
 
         return cls(df=d, name=name or (Path(path).stem if not isinstance(path, (bytes, bytearray)) else "ride"),
-                   disc_field=disc if disc in raw else None, amb_field=ambient if ambient in raw else None)
+                   disc_field=disc if disc in raw else None, amb_field=ambient if ambient in raw else None,
+                   laps=laps)
 
     @staticmethod
     def temperature_fields(path_or_df) -> list[str]:

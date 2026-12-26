@@ -26,6 +26,7 @@ PT100 / TMP007 ──► ESP32 ──BLE notify 1 Hz──► Connect IQ data fi
 | `ridetemp.py` | `Ride` class: load a FIT file (path **or bytes**), select a region, plot, map, summarise, export |
 | `aero.py` | Chung virtual elevation: `Weather` (Open-Meteo via `openmeteo-requests`), `air_density`, `AeroParams`, `ChungAnalysis` |
 | `brakeheat.py` | Inverse heat model: `DiscModel`, `Cooling`, `BrakeHeatEstimator` → Q_brake(t) into the disc |
+| `laps.py` | `LapDetector` (passes through a start/finish point), `lap_table` (per-lap rider/brake energy, powers, braking score), `rider_energy_kJ` |
 | `streamlit_app.py` | Streamlit app built on `Ride` (+ `BrakeEnergySection` using `brakeheat`) |
 | `map_hover_link.js` | Browser-side chart → map hover marker, and keeps chart zoom across reruns (mounted by `MapHoverLink`) |
 | `garmin_api.py` | `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file |
@@ -124,6 +125,13 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   tile map's zoom from the panel size (Web-Mercator fit, 420 px for the side panel).
 * A running Streamlit server reruns `streamlit_app.py` on change but can keep **old imported modules**
   (`ridetemp`, …) → `AttributeError`/`TypeError` on new API. Restart the server / reboot Streamlit Cloud.
+* Braking events part also has: **braking score** for the region = all-brakes energy ÷ rider energy (all
+  brakes = front disc ÷ the Chung fudge factor `ae_front_share`; rider energy at the cranks, gaps > 5 s count
+  as 0); **Laps** – `Ride.laps` (FIT `lap` messages → start_min/end_min; default source when ≥ 2) or
+  auto-detect (`lap_*` keys: start/finish = first GPS fix at region or ride start, radius, leave-by distance,
+  shortest lap). `st.data_editor` with a *Show* tick per lap (key hashes the lap set) → lap chart: lap time,
+  mean pedal power, mean all-brakes power (right axis). Synthetic 5-lap loop: laps found exactly, disc
+  energy per lap matches ½·m·0.7·Δv².
 * `ParameterFile` – sidebar *Save parameters (.json)* / *Load parameters (.json)* (uploader under section 1,
   `on_change` callback writes session state). `groups()` maps JSON groups (`fit_fields`, `sensor_offsets`,
   `rider`, `disc_model` = `bh_*` DEFAULTS, `aero` = `ae_*` DEFAULTS, `aero_fit_fixed`) to session keys; values

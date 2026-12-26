@@ -22,6 +22,7 @@ from plotly.subplots import make_subplots
 
 from aero import FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResult, Weather
 from brakeheat import MATERIALS, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
+from laps import LapDetector, lap_table, rider_energy_kJ
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
 from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride
 
@@ -556,6 +557,126 @@ class BrakeEnergySection:
         fig.update_xaxes(title_text=AXES[s.x], row=3, col=1)
         return fig
 
+    # ------------------------------------------------------------------ braking score and laps
+    LAP_DEFAULTS = {"lap_source": "auto", "lap_ref": "region", "lap_radius": 25.0, "lap_away": 150.0,
+                    "lap_min_s": 60.0}
+
+    @staticmethod
+    def front_share() -> float:
+        """The Chung section's fudge factor: the front disc's share of all braking."""
+        return float(st.session_state.get(AeroSection.P + "front_share", AeroSection.D.front_share))
+
+    def score_metrics(self, res: BrakeHeatResult, t0: float, t1: float):
+        r, share = self.app.ride, self.front_share()
+        disc = res.energy_between(t0 * 60, t1 * 60)
+        brakes = disc / max(share, 1e-6)
+        rider = rider_energy_kJ(r.df, t0, t1)
+        ok = bool(np.isfinite(rider) and rider > 0)
+        m = st.columns(3)
+        m[0].metric("Braking score (region)", f"{brakes / rider:.1%}" if ok else "–",
+                    f"front disc only {disc / rider:.1%}" if ok else "needs power data", delta_color="off",
+                    help="Energy dissipated by the brakes ÷ energy delivered by the rider, over the selected "
+                         "region. All brakes = front disc ÷ the fudge factor (section 6, default 0.7).")
+        m[1].metric("Energy into the brakes", f"{brakes:.1f} kJ",
+                    f"front disc {disc:.1f} kJ ÷ {share:g}", delta_color="off")
+        m[2].metric("Energy from the rider", f"{rider:.1f} kJ" if ok else "–", "at the cranks", delta_color="off")
+
+    def _lap_controls(self) -> pd.DataFrame | None:
+        """Lap source widgets → laps (start_min, end_min), or None after explaining why there are none."""
+        r, ss = self.app.ride, st.session_state
+        for k, v in self.LAP_DEFAULTS.items():
+            ss.setdefault(k, v)
+        rec = getattr(r, "laps", None)
+        n_rec = 0 if rec is None else len(rec)
+        opts = (["recorded"] if n_rec else []) + (["auto"] if r.has_gps else [])
+        if not opts:
+            st.caption("No laps recorded in the FIT file and no GPS to find them.")
+            return None
+        if ss.get(self.P + "laps_ride") != r.name:          # new ride: recorded laps if there are several
+            ss[self.P + "laps_ride"] = r.name
+            ss["lap_source"] = "recorded" if n_rec >= 2 else opts[-1]
+        if ss["lap_source"] not in opts:
+            ss["lap_source"] = opts[0]
+        c = st.columns([3, 3, 2, 2, 2])
+        c[0].radio("Laps from", opts, key="lap_source", horizontal=True,
+                   format_func={"recorded": f"FIT file ({n_rec})", "auto": "Auto-detect (GPS)"}.get)
+        if ss["lap_source"] == "recorded":
+            return rec[["start_min", "end_min"]].reset_index(drop=True)
+        c[1].selectbox("Start/finish point", ["region", "ride"], key="lap_ref",
+                       format_func={"region": "Start of region", "ride": "Start of ride"}.get,
+                       help="Laps are counted each time you pass this point. To use your own start line, "
+                            "select a region that begins there.")
+        c[2].number_input("Radius (m)", 5.0, 300.0, step=5.0, key="lap_radius",
+                          help="How close to the point counts as passing it.")
+        c[3].number_input("Leave by (m)", 20.0, 5000.0, step=10.0, key="lap_away",
+                          help="How far away you must go before the next pass counts.")
+        c[4].number_input("Shortest lap (s)", 10.0, 7200.0, step=10.0, key="lap_min_s")
+        g = r.df.dropna(subset=["lat", "lon"])
+        t_ref = self.app.region.t_range[0] if ss["lap_ref"] == "region" else 0.0
+        ref = g[g["t_min"] >= t_ref - 1e-9]
+        ref = ref.iloc[0] if len(ref) else g.iloc[-1]
+        det = LapDetector(float(ss["lap_radius"]), float(ss["lap_away"]), float(ss["lap_min_s"]))
+        return det.laps(r.df, float(ref["lat"]), float(ref["lon"]))
+
+    def laps_section(self, res: BrakeHeatResult):
+        st.markdown("**Laps**")
+        laps = self._lap_controls()
+        if laps is None:
+            return
+        if len(laps) == 0:
+            st.info("No laps found. Try a larger radius, a smaller *Leave by* distance or a shorter lap, "
+                    "or check the start/finish point.")
+            return
+        tab = lap_table(self.app.ride.df, laps, res, self.front_share())
+        tab.insert(1, "show", True)
+        tab.insert(3, "lap_time", [f"{int(t // 60)}:{t % 60:04.1f}" for t in tab["time_s"]])
+        ss = st.session_state
+        sig = abs(hash((self.app.ride.name, ss["lap_source"], ss["lap_ref"], ss["lap_radius"], ss["lap_away"],
+                        ss["lap_min_s"], self.app.region.version if ss["lap_ref"] == "region" else 0,
+                        tuple(np.round(laps["start_min"], 4)))))
+        nf = st.column_config.NumberColumn
+        ed = st.data_editor(
+            tab.drop(columns=["time_s"]), key=f"lap_editor_{sig}", hide_index=True, width="stretch",
+            disabled=[c for c in tab.columns if c != "show"],
+            column_config={
+                "lap": nf("Lap", format="%d"), "show": st.column_config.CheckboxColumn("Show", help="Plot this lap"),
+                "start_min": nf("Start (min)", format="%.2f"), "lap_time": "Lap time",
+                "distance_km": nf("Distance (km)", format="%.3f"), "speed_kmh": nf("Speed (km/h)", format="%.1f"),
+                "rider_kJ": nf("Rider (kJ)", format="%.1f"), "pedal_W": nf("Pedal power (W)", format="%.0f"),
+                "disc_kJ": nf("Front disc (kJ)", format="%.2f"), "brakes_kJ": nf("All brakes (kJ)", format="%.2f"),
+                "brake_W": nf("Braking power (W)", format="%.1f"),
+                "score": nf("Braking score", format="percent",
+                            help="Energy into all brakes ÷ energy from the rider, for the lap."),
+            })
+        sel = tab[ed["show"].to_numpy(bool)]
+        if sel.empty:
+            st.caption("Tick *Show* for the laps to plot.")
+            return
+        st.plotly_chart(self.lap_figure(sel), key=f"laps_{sig}", config={"displaylogo": False})
+
+    @staticmethod
+    def lap_figure(t: pd.DataFrame) -> go.Figure:
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.45, 0.55],
+                            specs=[[{}], [{"secondary_y": True}]])
+        hover_t = [f"{int(s // 60)}:{s % 60:04.1f}" for s in t["time_s"]]
+        fig.add_trace(go.Scatter(x=t["lap"], y=t["time_s"], mode="lines+markers", name="Lap time",
+                                 customdata=hover_t, hovertemplate="Lap %{x}: %{customdata}<extra></extra>",
+                                 line=dict(color="#111111")), row=1, col=1)
+        if t["pedal_W"].notna().any():
+            fig.add_trace(go.Scatter(x=t["lap"], y=t["pedal_W"], mode="lines+markers", name="Pedal power (mean)",
+                                     line=dict(color=POWER_COLOUR)), row=2, col=1)
+        fig.add_trace(go.Scatter(x=t["lap"], y=t["brake_W"], mode="lines+markers",
+                                 name="Braking power, all brakes (mean, right axis)", line=dict(color=Q_COLOUR)),
+                      row=2, col=1, secondary_y=True)
+        fig.update_layout(height=480, template="plotly_white", hovermode="x unified",
+                          legend=dict(orientation="h", y=-0.15), margin=dict(l=60, r=60, t=20, b=40))
+        fig.update_yaxes(title_text="Lap time (s)", row=1, col=1)
+        fig.update_yaxes(title_text="Pedal power (W)", rangemode="tozero", row=2, col=1)
+        fig.update_yaxes(title_text="Braking power (W)", rangemode="tozero", showgrid=False, row=2, col=1,
+                         secondary_y=True, title_font_color=Q_COLOUR, tickfont_color=Q_COLOUR)
+        fig.update_xaxes(title_text="Lap", dtick=1, row=2, col=1)
+        return fig
+
     def compute(self) -> tuple[BrakeHeatResult | None, str | None]:
         """The whole-ride inversion with the current settings (cached): (result, error message)."""
         if not self.app.ride.df["disc_raw"].notna().sum() > 10:
@@ -616,6 +737,7 @@ class BrakeEnergySection:
         ev = res.events(threshold_W=float(self._get("threshold_W")), mass_kg=app.settings.mass_kg,
                         t_range_s=(t0 * 60, t1 * 60))
         st.markdown(f"**Braking events in region** ({len(ev)})")
+        self.score_metrics(res, t0, t1)
         if len(ev):
             ev = ev.assign(start_min=ev["start_s"] / 60).drop(columns="start_s")
             ev = ev[["start_min"] + [col for col in ev.columns if col != "start_min"]]
@@ -637,6 +759,8 @@ class BrakeEnergySection:
             })
         else:
             st.caption("No braking above the threshold in this region.")
+
+        self.laps_section(res)
 
         cols = ["t_s", "speed_ms", "h_W_m2K", "amb_C", "sensor_C", "fit_C", "ring_C", "q_W", "energy_kJ"]
         st.download_button("Download Q_brake for this region (CSV)", f[cols].to_csv(index=False),
@@ -992,6 +1116,7 @@ class ParameterFile:
             "disc_model": {k: (bh.P + k, v) for k, v in bh.DEFAULTS.items()},
             "aero": {k: (ae.P + k, v) for k, v in ae.DEFAULTS.items()},
             "aero_fit_fixed": {k: (ae.P + "fix_" + k, v) for k, v in ae.FIT_FIXED_DEFAULT.items()},
+            "laps": {k.removeprefix("lap_"): (k, v) for k, v in bh.LAP_DEFAULTS.items() if k != "lap_source"},
         }
 
     def __init__(self, app: "RideTempApp"):

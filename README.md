@@ -56,6 +56,17 @@ squares; braking heat is forced to zero whenever the bike is stationary.
 4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
    a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.
 
+## Braking score and laps
+
+Under *Braking events in region*: the **braking score** – energy dissipated by all brakes ÷ energy delivered
+by the rider over the selected region (all brakes = front disc energy ÷ the fudge factor in section 6).
+
+**Laps**: the laps recorded in the FIT file (lap button / auto-lap), or auto-detected from GPS as passes
+through a start/finish point (the start of the selected region, or of the ride – select a region starting on
+your start line). The table gives lap time, distance, speed, rider and braking energy, time-averaged pedal
+and braking power and the braking score per lap; tick *Show* to choose which laps appear in the chart of
+lap time and mean powers against lap number.
+
 ## Parameters file (.json)
 
 Sidebar → *7 · Parameters file* → **Save parameters (.json)** writes everything you've set up for a bike and
