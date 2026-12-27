@@ -62,7 +62,7 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   stationary-only constraint, **h_30 is not identifiable** (fitting it runs away to 300–500, energy ×3–6):
   phantom heat while moving offsets fast cooling. With h_30 right, h_still + sensor calibration gives energy
   within ~6 % on synthetic data (bias from λ = 0.1). The earlier slowing/descending constraint did allow h_30
-  to be fitted (energy within ~2 %). Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
+  to be fitted (energy within ~2 %). h_still input and calibration range 1/2–500 W/m²K. Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
   h_still 40, h_30 124 W/m²K, smoothing λ 0.1 (→ peak lag ≈ 17 s at 20 km/h, 27 s stationary). Constant
   ambient defaults to the ride's coolest disc reading.
 * `events()` compares disc energy with the drop in ½mv² + mgh to the lowest point in the event
@@ -111,6 +111,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   `_fetch_weather`, Chung on the selected region using the braking result returned by
   `BrakeEnergySection.render()`. Fit: `ae_fix_<param>` checkboxes, *Fit* / *Undo fit* buttons whose callbacks
   write the `ae_*` inputs (`ae_fit_prev` for undo, `ae_fit_out` = summary shown under the buttons).
+* `WindArrows` – sidebar *Wind arrows* (`map_wind`): 8 arrows evenly along the region on the map (tile:
+  `Scattermap` in lat/lon; tile-free: metres/km via `meta.xy_unit_m`), pointing where the 10 m wind blows
+  **to**, wind at the time each point was passed (`AeroSection.weather()`, same source as Chung, cached),
+  length ∝ speed (max 15 % of the region size), cyan over a white halo; annotation with the vector-mean
+  wind. Traces are appended after the route/marker traces, so map selections (curve 1) are unaffected.
+  Offline → caption, map without arrows.
 * `MapHoverLink` – hovering any time-series chart moves a marker on the route map. Hover events never
   reach Python, so it's `map_hover_link.js` as an **`st.components.v2`** component (runs in the page, no
   iframe; registered once via `st.cache_resource`). Charts opt in with `layout.meta.ride_link` =

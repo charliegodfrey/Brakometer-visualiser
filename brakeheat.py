@@ -452,7 +452,7 @@ class BrakeHeatEstimator:
         return BrakeHeatResult(frame, m, s, rms, m.lag_s(max(v_typ, 1.0)))
 
     # ---------------------------------------------------------------- self-calibration
-    CALIBRATABLE = {"h_still": (2.0, 200.0), "h_30": (10.0, 500.0), "sensor_mm": (1.0, None),
+    CALIBRATABLE = {"h_still": (2.0, 500.0), "h_30": (10.0, 500.0), "sensor_mm": (1.0, None),
                     "sensor_tau_s": (0.5, 30.0)}
 
     @staticmethod

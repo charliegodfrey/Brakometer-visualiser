@@ -46,6 +46,7 @@ class Settings:
     map_side: bool = True
     map_colour: str = "disc"
     tiles: bool = True
+    wind_arrows: bool = True
     fix_scale: bool = False
     cmin: float | None = None
     cmax: float | None = None
@@ -462,7 +463,7 @@ class BrakeEnergySection:
 
             st.markdown("**Cooling** h(v) = h_still + (h_30 − h_still)·(v / 30 km/h)ⁿ")
             c = st.columns(3)
-            c[0].number_input("h_still (W/m²K)", 1.0, 100.0, step=0.5, key=P + "h_still",
+            c[0].number_input("h_still (W/m²K)", 1.0, 500.0, step=0.5, key=P + "h_still",
                               help="When stationary: natural convection + radiation.")
             c[1].number_input("h_30 (W/m²K)", 1.0, 400.0, step=1.0, key=P + "h_30",
                               help="Forced convection at 30 km/h.")
@@ -1063,6 +1064,95 @@ class AeroSection:
                            file_name=f"{r.name}_chung_{t0:.1f}-{t1:.1f}min.csv", mime="text/csv")
 
 
+# ====================================================================== wind arrows on the map
+class WindArrows:
+    """Arrows on the route map showing where the wind blows towards (Open-Meteo 10 m wind, or manual).
+    N arrows are spread evenly along the selected region, each with the wind at the time you passed;
+    the length is proportional to the wind speed (the strongest is 15 % of the region's size)."""
+
+    N = 8
+    COLOUR = "#00a8e8"                  # bright cyan, drawn over a white halo: stands out from the colour scale
+    LABEL_COLOUR = "#005f86"
+    COMPASS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+
+    def __init__(self, ride: Ride, t_range: tuple[float, float], weather: Weather):
+        self.ride, self.t_range, self.weather = ride, t_range, weather
+
+    @classmethod
+    def compass(cls, deg: float) -> str:
+        return cls.COMPASS[int((deg % 360) / 22.5 + 0.5) % 16]
+
+    def arrows(self) -> pd.DataFrame:
+        """Arrow anchor points: lat, lon, east_m, north_m (from the ride start), time, wind_ms, wind_from_deg."""
+        g = self.ride.df.dropna(subset=["lat", "lon"])
+        g = g[g["t_min"].between(*self.t_range)]
+        if len(g) < 2:
+            return pd.DataFrame()
+        d = g["dist_km"].ffill().fillna(0).to_numpy()
+        targets = np.linspace(d[0], d[-1], self.N + 2)[1:-1] if d[-1] > d[0] else np.linspace(0, 0, 1)
+        idx = np.unique(np.clip(np.searchsorted(d, targets), 0, len(g) - 1))
+        pts = g.iloc[idx]
+        w = self.weather.at(pts["timestamp"])
+        east, north = self.ride.local_xy(pts)
+        return pd.DataFrame({"lat": pts["lat"].to_numpy(), "lon": pts["lon"].to_numpy(), "east_m": east,
+                             "north_m": north, "time": pts["timestamp"].to_numpy(),
+                             "wind_ms": w["wind_ms"].to_numpy(), "wind_from_deg": w["wind_from_deg"].to_numpy()})
+
+    def add(self, fig: go.Figure, basemap: bool) -> go.Figure:
+        a = self.arrows()
+        if a.empty or not (a["wind_ms"] > 0.05).any():
+            return fig
+        g = self.ride.df.dropna(subset=["lat", "lon"])
+        g = g[g["t_min"].between(*self.t_range)]
+        ex, ny = self.ride.local_xy(g)
+        size_m = max(float(np.hypot(np.ptp(ex), np.ptp(ny))), 100.0)
+        L_max = 0.15 * size_m
+        w_max = float(a["wind_ms"].max())
+        k = (fig.layout.meta or {}).get("xy_unit_m", 1.0) if not basemap else 1.0
+        coslat = np.cos(np.radians(float(a["lat"].mean())))
+        xs, ys, text = [], [], []
+        for _, r in a.iterrows():
+            if r["wind_ms"] <= 0.05:
+                continue
+            L = L_max * r["wind_ms"] / w_max
+            to = np.radians(r["wind_from_deg"] + 180)                  # direction the wind blows towards
+            u = np.array([np.sin(to), np.cos(to)])                     # east, north
+            c = np.array([r["east_m"], r["north_m"]])
+            tail, tip = c - 0.5 * L * u, c + 0.5 * L * u
+            heads = [tip - 0.35 * L * np.array([np.sin(to + s), np.cos(to + s)]) for s in (0.45, -0.45)]
+            label = (f"Wind at 10 m: {r['wind_ms']:.1f} m/s from {r['wind_from_deg']:.0f}° "
+                     f"({self.compass(r['wind_from_deg'])})<br>{pd.Timestamp(r['time']).strftime('%H:%M')} UTC")
+            for seg in ((tail, tip), (heads[0], tip, heads[1])):
+                for p in seg:
+                    xs.append(p[0]); ys.append(p[1]); text.append(label)
+                xs.append(None); ys.append(None); text.append(None)
+        if basemap:
+            lat0, lon0 = float(g["lat"].iloc[0]), float(g["lon"].iloc[0])
+            e0, n0 = self.ride.local_xy(g.iloc[:1])
+            lat = [None if y is None else lat0 + np.degrees((y - n0[0]) / 6371000.0) for y in ys]
+            lon = [None if x is None else lon0 + np.degrees((x - e0[0]) / (6371000.0 * coslat)) for x in xs]
+            for name, colour, width in (("wind halo", "white", 7), ("wind", self.COLOUR, 3.5)):
+                fig.add_trace(go.Scattermap(lat=lat, lon=lon, mode="lines", name=name, text=text,
+                                            line=dict(color=colour, width=width),
+                                            hovertemplate="%{text}<extra></extra>"))
+        else:
+            x = [None if v is None else v / k for v in xs]
+            y = [None if v is None else v / k for v in ys]
+            for name, colour, width in (("wind halo", "white", 6.5), ("wind", self.COLOUR, 3)):
+                fig.add_trace(go.Scatter(x=x, y=y, mode="lines", name=name, text=text,
+                                         line=dict(color=colour, width=width), hovertemplate="%{text}<extra></extra>"))
+        # summary: vector-mean wind over the region
+        rad = np.radians(a["wind_from_deg"])
+        um, vm = float((a["wind_ms"] * np.sin(rad)).mean()), float((a["wind_ms"] * np.cos(rad)).mean())
+        frm = np.degrees(np.arctan2(um, vm)) % 360
+        fig.add_annotation(xref="paper", yref="paper", x=0.01, y=0.99, xanchor="left", yanchor="top",
+                           showarrow=False, align="left", bgcolor="rgba(255,255,255,0.85)",
+                           bordercolor=self.COLOUR, borderwidth=1, font=dict(color=self.LABEL_COLOUR, size=12),
+                           text=f"Wind (10 m) from {self.compass(frm)} ({frm:.0f}°), "
+                                f"{a['wind_ms'].min():.1f}–{w_max:.1f} m/s · {self.weather.source}")
+        return fig
+
+
 # ====================================================================== chart → map hover link
 class MapHoverLink:
     """Moves a marker along the route map as the cursor moves along any time-series chart, and keeps
@@ -1309,6 +1399,10 @@ class RideTempApp:
                                          "(needs section 5 on).")
         s.tiles = sb.checkbox("Background map tiles", value=True, key="tiles",
                               help="Untick to draw the route on plain axes (works offline).")
+        s.wind_arrows = sb.checkbox("Wind arrows", value=True, key="map_wind", disabled=not s.show_map,
+                                    help="Arrows along the route pointing where the wind blows towards "
+                                         "(10 m wind from the Chung section's weather source, at the time you "
+                                         "passed). Longer = stronger.")
         s.fix_scale = sb.checkbox("Fixed colour scale", value=False, key="fix_scale",
                                   help="Keep the same colours while zooming, so regions are comparable.")
         if s.fix_scale:
@@ -1441,6 +1535,11 @@ class RideTempApp:
                     amb_offset=s.amb_offset, cmin=s.cmin, cmax=s.cmax, basemap=s.tiles,
                     height=self.MAP_SIDE_HEIGHT if s.map_side else 560,
                     width_px=self.MAP_SIDE_WIDTH if s.map_side else 1000, show=False)
+        if s.wind_arrows:
+            try:
+                WindArrows(r, xr, AeroSection(self, None).weather()).add(fig, basemap=s.tiles)
+            except Exception as e:                       # e.g. offline: the map still works without arrows
+                st.caption(f"Wind arrows unavailable: {e}")
         fig.update_layout(dragmode="lasso", title=None, margin=dict(t=10),
                           meta={**(fig.layout.meta or {}), "ride_link": "map"})
         key = f"map_{self.region.version}_{s.tiles}"

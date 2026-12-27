@@ -18,7 +18,8 @@ streamlit run streamlit_app.py
 
 **Zooming in the app:** drag across the first chart (the braking-energy chart, or the temperature plot when braking is off), or box/lasso-select points on the map –
 both plots zoom to that region; double-click the first chart to go back to the full ride. Use the Region slider for fine adjustment, **◀ Back** to undo and
-**Full ride** to reset. Tick *Fixed colour scale* to keep map colours comparable while zooming.
+**Full ride** to reset. Tick *Fixed colour scale* to keep map colours comparable while zooming. *Wind arrows* shows where the 10 m
+wind (from the weather source in section 6) blew at the time you passed each point; longer = stronger.
 
 **Linked map marker:** move the cursor along any of the time-series charts and a marker follows along
 the route on the map (with or without map tiles). The map stays in view on the right while you scroll;
