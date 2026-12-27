@@ -77,8 +77,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * Wind: Open-Meteo hourly 10 m wind at the ride's mean position (**rounded to 0.01° before sending**),
   interpolated as a vector, × `wind_factor`, projected on the smoothed GPS heading (positive = headwind).
   `historical-forecast-api` (2022+, high-res) with ERA5 `archive-api` fallback; or `Weather.manual`.
-* ρ: moist air from T (ambient sensor or weather), RH, surface pressure corrected from the weather grid
-  elevation (`Elevation()`, e.g. 342 m vs ride 120 m) to the ride altitude.
+* ρ **every second at the recorded elevation** (`air_at`): surface pressure moved hypsometrically from the
+  weather elevation (`Elevation()`, e.g. 342 m vs ride 120 m; manual weather = sea level) with the layer's
+  mean temperature; weather T moved with the 6.5 K/km lapse rate (`Weather.lapse`, off for manual) unless the
+  ambient sensor is used; water vapour carried as vapour pressure ∝ p (not RH), capped at saturation.
+  Matches the ISA exactly 0–1000 m; the old version (no lapse, RH carried) was +0.5 % at 120 m vs 342 m.
+  No elevation → weather elevation (app warns).
 * `ChungAnalysis.prepare(...)` → `ChungInputs` (1 s grid, weather, ρ, 10 m headwind, front Q) once;
   `evaluate(inputs, params)` → `ChungResult`; `run` = both. `fit(inputs, free)`: scipy `least_squares` (trf,
   bounds `FIT_PARAMS` = the app's input ranges) on VE − altitude; `front_share` is fitted as its reciprocal
@@ -141,7 +145,13 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * The plain temperature chart (`trace_section`) is drawn **only when there is no braking result** (section 5
   off, no disc data or inversion failed) – otherwise the braking chart shows the same data and is the page's
   first chart: `dragmode="select"` + `on_select` → `on_trace_select(key)` (box x-range; `window` only for the
-  trace chart, whose point_index maps to plotted rows).
+  trace chart, whose point_index maps to plotted rows). **Double-click → full ride**: charts with
+  `meta.full_on_dblclick` get a JS handler that calls `setTriggerValue("full_ride", …)`; `MapHoverLink.mount`
+  passes `on_full_ride_change=region.reset`. In select mode Plotly emits `plotly_deselect` (not
+  `plotly_doubleclick`) for a double-click, so both are handled (600 ms debounce). Python can't see the
+  double-click any other way: a redrawn chart has no selection, so `on_select` never fires.
+* Component JS is registered once per server (`st.cache_resource`): **restart the server** after editing
+  `map_hover_link.js`.
 * `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
 
 Streamlit gotchas used deliberately:

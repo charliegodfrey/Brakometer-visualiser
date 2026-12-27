@@ -47,16 +47,49 @@ def saturation_vapour_pressure(T_C):
 
 
 def air_density(T_C, rh_pct, p_Pa):
-    """Moist-air density, kg/m³."""
-    T_K = np.asarray(T_C, float) + 273.15
+    """Moist-air density, kg/m³, from relative humidity."""
     pv = np.clip(np.asarray(rh_pct, float), 0, 100) / 100 * saturation_vapour_pressure(T_C)
+    return air_density_pv(T_C, pv, p_Pa)
+
+
+def air_density_pv(T_C, pv_Pa, p_Pa):
+    """Moist-air density, kg/m³, from the water-vapour partial pressure."""
+    T_K = np.asarray(T_C, float) + 273.15
+    pv = np.asarray(pv_Pa, float)
     return (np.asarray(p_Pa, float) - pv) / (R_DRY * T_K) + pv / (R_VAP * T_K)
 
 
 def pressure_at(p_Pa, from_elev_m, to_elev_m, T_C):
-    """Hypsometric correction of pressure between two elevations (isothermal over the difference)."""
+    """Hypsometric correction of pressure between two elevations; T_C = mean temperature of the layer."""
     T_K = np.asarray(T_C, float) + 273.15
     return np.asarray(p_Pa, float) * np.exp(-G0 * (np.asarray(to_elev_m, float) - from_elev_m) / (R_DRY * T_K))
+
+
+LAPSE_K_PER_M = 0.0065            # standard-atmosphere temperature lapse rate
+
+
+def air_at(w: pd.DataFrame, ref_elev_m: float, elev_m, T_measured_C=None, lapse: bool = True) -> pd.DataFrame:
+    """Air state at the rider, point by point.
+    w: weather (temp_C, rh_pct, p_surface_hPa) valid at ref_elev_m (Open-Meteo: its grid/downscaling
+    elevation); elev_m: the rider's elevation at each point (NaN → ref_elev_m).
+    * temperature: the measured one where given, else the weather's moved to the rider's elevation with
+      the standard lapse rate (lapse=False: used as it is, e.g. manual weather);
+    * pressure: hypsometric from ref_elev_m to the rider, with the layer's mean (weather) temperature;
+    * humidity: the water-vapour amount is carried, not the relative humidity – the vapour pressure
+      scales with total pressure (constant mixing ratio) and is capped at saturation.
+    → DataFrame: elev_m, temp_C, p_Pa, pv_Pa, rh_pct, rho."""
+    z = np.asarray(elev_m, float)
+    z = np.where(np.isfinite(z), z, ref_elev_m)
+    T_ref = w["temp_C"].to_numpy(float)
+    T_w = T_ref - LAPSE_K_PER_M * (z - ref_elev_m) if lapse else T_ref
+    T = T_w if T_measured_C is None else np.asarray(T_measured_C, float)
+    T = np.where(np.isfinite(T), T, T_w)
+    p_ref = w["p_surface_hPa"].to_numpy(float) * 100
+    p = pressure_at(p_ref, ref_elev_m, z, 0.5 * (T_ref + T_w))
+    pv = np.clip(w["rh_pct"].to_numpy(float), 0, 100) / 100 * saturation_vapour_pressure(T_ref) * p / p_ref
+    pv = np.minimum(pv, saturation_vapour_pressure(T))
+    return pd.DataFrame({"elev_m": z, "temp_C": T, "p_Pa": p, "pv_Pa": pv,
+                         "rh_pct": 100 * pv / saturation_vapour_pressure(T), "rho": air_density_pv(T, pv, p)})
 
 
 # ====================================================================== weather
@@ -69,6 +102,7 @@ class Weather:
     source: str
     lat: float | None = None
     lon: float | None = None
+    lapse: bool = True           # temperature refers to grid_elevation_m (False: used as given, e.g. manual)
 
     @classmethod
     def manual(cls, wind_ms: float, wind_from_deg: float, temp_C: float, rh_pct: float,
@@ -76,7 +110,7 @@ class Weather:
         """Constant weather; p_hPa is the pressure at elevation_m."""
         f = pd.DataFrame([[temp_C, rh_pct, p_hPa, wind_ms, wind_from_deg]], columns=COLUMNS,
                          index=pd.DatetimeIndex([pd.Timestamp(0, tz="UTC")]))
-        return cls(f, float(elevation_m), "manual")
+        return cls(f, float(elevation_m), "manual", lapse=False)
 
     @classmethod
     def open_meteo(cls, lat: float, lon: float, t_start: pd.Timestamp, t_end: pd.Timestamp,
@@ -239,11 +273,10 @@ class ChungAnalysis:
 
         times = t0 + pd.to_timedelta(grid, unit="s")
         w = weather.at(times)
-        T = on_grid(ambient_C) if ambient_C is not None else w["temp_C"].to_numpy()
-        T = np.where(np.isfinite(T), T, w["temp_C"].to_numpy())
-        alt_for_p = np.where(np.isfinite(alt), alt, weather.grid_elevation_m)
-        p_Pa = pressure_at(w["p_surface_hPa"].to_numpy() * 100, weather.grid_elevation_m, alt_for_p, T)
-        rho = air_density(T, w["rh_pct"].to_numpy(), p_Pa)
+        # air density at every point, at the rider's recorded elevation (see air_at)
+        air = air_at(w, weather.grid_elevation_m, alt, on_grid(ambient_C) if ambient_C is not None else None,
+                     lapse=getattr(weather, "lapse", True))
+        T, p_Pa, rho = air["temp_C"].to_numpy(), air["p_Pa"].to_numpy(), air["rho"].to_numpy()
 
         # headwind per unit wind factor: wind blows FROM wind_from_deg; positive against the direction of travel
         rel = np.radians(w["wind_from_deg"].to_numpy() - hdg)

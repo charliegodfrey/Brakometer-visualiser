@@ -721,13 +721,14 @@ class BrakeEnergySection:
         m[4].metric("Sensor lag", f"{res.lag_s:.0f} s", "at median speed", delta_color="off")
 
         # this is the page's first chart: drag across it to select a region (like the map)
-        fig = self.figure(f).update_layout(meta=dict(ride_link="series", zoom_id=app.zoom_id("brake")),
+        fig = self.figure(f).update_layout(meta=dict(ride_link="series", zoom_id=app.zoom_id("brake"),
+                                                     full_on_dblclick=True),
                                            dragmode="select", selectdirection="h")
         key = f"brake_{app.region.version}"
         st.plotly_chart(fig, key=key, on_select=lambda: app.on_trace_select(key), selection_mode=("box",),
                         config={"displaylogo": False})
-        st.caption("Drag across the chart to zoom the whole page to that region; use the toolbar's zoom to "
-                   "look closer without changing the region.")
+        st.caption("Drag across the chart to zoom the whole page to that region; double-click to go back to "
+                   "the full ride. The toolbar's zoom looks closer without changing the region.")
         if t1 * 60 > res.frame["t_s"].iloc[-1] - 2 * res.lag_s:
             st.caption("⚠ The last ~lag seconds of the ride have no later measurements to pin down Q_brake; "
                        "braking right at the end is under-estimated.")
@@ -1026,8 +1027,16 @@ class AeroSection:
                     if f["err_nobrake_m"].notna().any() else None, delta_color="off",
                     help="Positive: VE ends above the road → more energy than drag+rolling account for "
                          "(CdA/Crr too low, or braking under-estimated).")
-        m[2].metric("Air density", f"{f['rho'].mean():.4f} kg/m³",
-                    f"{f['temp_C'].mean():.1f} °C · {f['p_hPa'].mean():.0f} hPa", delta_color="off")
+        m[2].metric("Air density (mean)", f"{f['rho'].mean():.4f} kg/m³",
+                    f"{f['rho'].min():.4f}–{f['rho'].max():.4f} · {f['temp_C'].mean():.1f} °C · "
+                    f"{f['p_hPa'].mean():.0f} hPa", delta_color="off",
+                    help="Worked out every second at your recorded elevation: pressure moved from the weather "
+                         f"data's elevation ({weather.grid_elevation_m:.0f} m) to yours, weather temperature "
+                         "moved with the standard lapse rate (6.5 K/km) unless the ambient sensor is used, "
+                         "and the same amount of water vapour. The range is over the region.")
+        if not f["alt_m"].notna().any():
+            st.warning(f"This ride has no elevation, so air density is taken at the weather data's elevation "
+                       f"({weather.grid_elevation_m:.0f} m).")
         wf = weather.at([r.df["timestamp"].iloc[0] + pd.Timedelta(seconds=float(f["t_s"].mean()))]).iloc[0]
         m[3].metric("Wind at 10 m", f"{wf['wind_ms']:.1f} m/s", f"from {wf['wind_from_deg']:.0f}° · "
                     f"{weather.source}", delta_color="off")
@@ -1048,7 +1057,7 @@ class AeroSection:
                         "- Compare the solid and dashed lines to see how much the braking correction matters.\n"
                         "- Gusty or sheltered roads: adjust the wind factor, or use calm-day rides.")
         cols = ["t_s", "speed_ms", "power_W", "alt_m", "heading_deg", "wind_ms", "wind_from_deg", "headwind_ms",
-                "v_air_ms", "rho", "P_aero", "P_roll", "P_brake", "ve_m", "ve_nobrake_m"]
+                "v_air_ms", "rho", "temp_C", "p_hPa", "P_aero", "P_roll", "P_brake", "ve_m", "ve_nobrake_m"]
         t0, t1 = app.region.t_range
         st.download_button("Download virtual elevation for this region (CSV)", f[cols].to_csv(index=False),
                            file_name=f"{r.name}_chung_{t0:.1f}-{t1:.1f}min.csv", mime="text/csv")
@@ -1063,8 +1072,9 @@ class MapHoverLink:
 
     MAX_POINTS = 5000
 
-    def __init__(self, ride: Ride, x: str, with_route: bool = True):
+    def __init__(self, ride: Ride, x: str, with_route: bool = True, on_full_ride=None):
         self.ride, self.x, self.with_route = ride, x, with_route
+        self.on_full_ride = on_full_ride or (lambda: None)     # double-click on a full_on_dblclick chart
 
     @staticmethod
     @st.cache_resource
@@ -1093,7 +1103,7 @@ class MapHoverLink:
                 "east_m": np.round(east[sl], 2).tolist(), "north_m": np.round(north[sl], 2).tolist()}
 
     def mount(self):
-        self._component()(data=self.payload(), key="ride_map_hover_link")
+        self._component()(data=self.payload(), key="ride_map_hover_link", on_full_ride_change=self.on_full_ride)
 
 
 # ====================================================================== parameters file (.json)
@@ -1361,7 +1371,7 @@ class RideTempApp:
                     help="Move the end one sample earlier")
         b[6].button("▶", key="end_fwd", on_click=reg.nudge, args=("end", +1), width="stretch",
                     help="Move the end one sample later")
-        st.caption("Tip: drag across the first chart, or box/lasso-select points on the map, to zoom into that region. "
+        st.caption("Tip: drag across the first chart, or box/lasso-select points on the map, to zoom into that region; double-click the first chart for the full ride. "
                    "◀ ▶ move the start or end by one recorded point.")
 
     # ------------------------------------------------------------------ selection handling
@@ -1416,7 +1426,7 @@ class RideTempApp:
                      disc_offset=s.disc_offset, amb_offset=s.amb_offset, power_smooth_s=s.power_avg,
                      elevation=s.elevation, height=480, show=False)
         fig.update_layout(dragmode="select", selectdirection="h", title=None,
-                          margin=dict(t=20), meta=dict(ride_link="series", zoom_id=self.zoom_id("trace")))
+                          margin=dict(t=20), meta=dict(ride_link="series", zoom_id=self.zoom_id("trace"), full_on_dblclick=True))
         key = f"trace_{self.region.version}"
         st.plotly_chart(fig, key=key, on_select=lambda: self.on_trace_select(key, window),
                         selection_mode=("box",), config={"displaylogo": False})
@@ -1511,7 +1521,8 @@ class RideTempApp:
             self.content_sections()
             self.map_section()
         # also keeps each chart's zoom when Streamlit redraws it (see zoom_id)
-        MapHoverLink(self.ride, self.settings.x, with_route=self.settings.show_map and self.ride.has_gps).mount()
+        MapHoverLink(self.ride, self.settings.x, with_route=self.settings.show_map and self.ride.has_gps,
+                     on_full_ride=self.region.reset).mount()
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ streamlit run streamlit_app.py
 ```
 
 **Zooming in the app:** drag across the first chart (the braking-energy chart, or the temperature plot when braking is off), or box/lasso-select points on the map –
-both plots zoom to that region. Use the Region slider for fine adjustment, **◀ Back** to undo and
+both plots zoom to that region; double-click the first chart to go back to the full ride. Use the Region slider for fine adjustment, **◀ Back** to undo and
 **Full ride** to reset. Tick *Fixed colour scale* to keep map colours comparable while zooming.
 
 **Linked map marker:** move the cursor along any of the time-series charts and a marker follows along

@@ -12,13 +12,16 @@
 // new CdA), so Plotly's uirevision can't help. Charts with layout.meta.zoom_id have their x range saved on
 // every zoom/pan; a redrawn chart with the same zoom_id gets that x range back, with each y axis fitted
 // to the data now visible. Double-click (autorange) forgets it. Python changes the id for a new region.
-// Everything here is display only: nothing is sent back to Python.
+//
+// Charts with layout.meta.full_on_dblclick send a "full_ride" trigger to Python on double-click, which
+// resets the selected region to the whole ride. Apart from that, nothing is sent back to Python.
 
 export default function (component) {
   const S = (window.__rideMapLink = window.__rideMapLink || { bound: new WeakSet(), timer: null });
   S.zoom = S.zoom || {};                                      // zoom_id → {xaxis: [lo, hi], xaxis2: …}
   S.zoomBound = S.zoomBound || new WeakSet();
   S.data = component.data;
+  S.trigger = component.setTriggerValue;                     // latest mount's, used by the handlers below
 
   const plots = () => Array.from(document.querySelectorAll(".js-plotly-plot"));
   const role = (gd) => gd.layout && gd.layout.meta && gd.layout.meta.ride_link;
@@ -164,6 +167,16 @@ export default function (component) {
         S.zoomBound.add(gd);
         gd.on("plotly_relayout", (ev) => { try { onRelayout(gd, ev); } catch (e) { /* display only */ } });
         try { restoreZoom(gd); } catch (e) { /* display only */ }
+      }
+      if (gd.layout && gd.layout.meta && gd.layout.meta.full_on_dblclick && !gd.__rideDbl && typeof gd.on === "function") {
+        gd.__rideDbl = true;
+        // in select mode Plotly reports a double-click as plotly_deselect, in zoom mode as plotly_doubleclick
+        const full = () => {
+          const now = Date.now();
+          if (S.trigger && now - (S.lastFull || 0) > 600) { S.lastFull = now; S.trigger("full_ride", now); }
+        };
+        gd.on("plotly_doubleclick", full);
+        gd.on("plotly_deselect", full);
       }
       if (role(gd) !== "series" || S.bound.has(gd) || typeof gd.on !== "function") continue;
       S.bound.add(gd);
