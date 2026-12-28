@@ -348,8 +348,12 @@ class BrakeEnergySection:
         "thickness_mm": D.thickness_mm, "sensor_mm": D.sensor_mm, "sensor_tau_s": D.sensor_tau_s,
         "h_still": D.cooling.h_still, "h_30": D.cooling.h_30, "exponent": D.cooling.exponent,
         "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "sensor", "amb_const": 15.0,   # amb_const: per ride
-        "lag_target": 30.0, "lag_speed": 20.0, "threshold_W": 30.0,
+        "threshold_W": 30.0,
+        # calibration: ticked = fixed (not iterated)
+        "fix_h_still": False, "fix_h_30": False, "fix_sensor_mm": False,
     }
+    CALIB_PARAMS = {"h_still": ("h_still", "W/m²K", 1), "h_30": ("h_30", "W/m²K", 1),
+                    "sensor_mm": ("distance from track", "mm", 2)}
     SMOOTHING = [1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0]
 
     def __init__(self, app: "RideTempApp"):
@@ -395,20 +399,21 @@ class BrakeEnergySection:
         return ((w["t_min"] * 60).to_numpy(), w["speed"].fillna(0).to_numpy(), w["disc_C"].to_numpy(), amb, alt)
 
     # ------------------------------------------------------------------ callbacks
-    def _set_lag(self):
-        m = self.model().with_lag(float(self._get("lag_target")), float(self._get("lag_speed")))
-        st.session_state[self.P + "sensor_mm"] = float(m.sensor_mm)
-
     def _calibrate(self):
         t0, t1 = self.app.region.t_range
         if t1 - t0 < 5:
             st.session_state[self.P + "calib_msg"] = ("warning", "Select at least 5 minutes with clear stops "
                                                                  "and cooling periods to calibrate.")
             return
+        params = tuple(k for k in self.CALIB_PARAMS if not self._get("fix_" + k))
+        if not params:
+            st.session_state[self.P + "calib_msg"] = ("warning", "All three are fixed – untick at least one "
+                                                                 "of h_still, h_30 and distance from track.")
+            return
         est = BrakeHeatEstimator(self.model(), self.inverse_settings())
         bar = st.progress(0.0, "Calibrating…")
         try:
-            model, hist = est.calibrate(*self._inputs((t0, t1)), params=("h_still", "sensor_mm"), max_evals=60,
+            model, hist = est.calibrate(*self._inputs((t0, t1)), params=params, max_evals=40 + 25 * len(params),
                                         progress=lambda i, n, h: bar.progress(min(i / n, 1.0),
                                                                               f"Calibrating… fit {h['rms_K']:.3f} K"))
         except Exception as e:
@@ -418,14 +423,27 @@ class BrakeEnergySection:
             bar.empty()
         before = hist.iloc[0]
         best = hist.loc[hist["rms_K"].idxmin()]
-        st.session_state[self.P + "h_still"] = round(float(model.cooling.h_still), 2)
-        st.session_state[self.P + "sensor_mm"] = round(float(model.sensor_mm), 2)
-        st.session_state[self.P + "calib_msg"] = (
-            "success",
-            f"Calibrated on {t0:.1f}–{t1:.1f} min: h_still {model.cooling.h_still:.1f} W/m²K, "
-            f"sensor {model.sensor_mm:.1f} mm (h_30 kept at {model.cooling.h_30:.0f}). "
-            f"Fit {before['rms_K']:.3f} → {best['rms_K']:.3f} K; region energy {before['energy_kJ']:.1f} → "
-            f"{best['energy_kJ']:.1f} kJ.")
+        parts, kept, limits = [], [], []
+        for k, (label, unit, nd) in self.CALIB_PARAMS.items():
+            val = float(BrakeHeatEstimator.get_param(model, k))
+            if k in params:
+                st.session_state[self.P + k] = round(val, 2)
+                parts.append(f"{label} {val:.{nd}f} {unit}")
+                lo, hi = BrakeHeatEstimator.CALIBRATABLE[k]
+                hi = hi or model.spoke_length_mm
+                if val <= lo * 1.02 or val >= hi * 0.98:
+                    limits.append(label)
+            else:
+                kept.append(f"{label} {val:.{nd}f}")
+        text = (f"Calibrated on {t0:.1f}–{t1:.1f} min: " + ", ".join(parts)
+                + (f" (fixed: {', '.join(kept)})" if kept else "") + ". "
+                f"Fit {before['rms_K']:.3f} → {best['rms_K']:.3f} K; region energy {before['energy_kJ']:.1f} → "
+                f"{best['energy_kJ']:.1f} kJ.")
+        if limits:
+            text += (f" ⚠ {', '.join(limits)} ended at the limit of its range: the data can't pin it down "
+                     "(h_30 often runs away because extra braking can hide faster cooling) – consider fixing it "
+                     "and calibrating again.")
+        st.session_state[self.P + "calib_msg"] = ("warning" if limits else "success", text)
 
     def _reset(self):
         for k, v in self.DEFAULTS.items():
@@ -450,23 +468,23 @@ class BrakeEnergySection:
             c[5].number_input("Spoke width (mm)", 1.0, 30.0, step=0.5, key=P + "spoke_width_mm")
             c[6].number_input("Thickness (mm)", 0.5, 5.0, step=0.1, key=P + "thickness_mm")
 
+            fix_help = "Ticked: kept as entered when you press *Calibrate on selected region*."
             st.markdown("**Sensor** on the spoke")
-            c = st.columns([2, 2, 2, 2, 2])
+            c = st.columns([2, 2, 3])
             c[0].number_input("Distance from track (mm)", 0.5, 120.0, step=0.5, format="%.2f", key=P + "sensor_mm",
                               help="Sets the lag: heat takes longer to diffuse further along the spoke.")
+            c[0].checkbox("Fix distance", key=P + "fix_sensor_mm", help=fix_help)
             c[1].number_input("Sensor time constant (s)", 0.0, 60.0, step=0.5, key=P + "sensor_tau_s",
                               help="The sensor's own response (thermal mass of the PT100 and glue).")
-            c[2].number_input("Target lag (s)", 5.0, 200.0, step=1.0, key=P + "lag_target",
-                              help="Time from a short brake to the sensor's peak.")
-            c[3].number_input("…at speed (km/h)", 0.0, 60.0, step=1.0, key=P + "lag_speed")
-            c[4].button("Place sensor for this lag", on_click=self._set_lag, width="stretch")
 
             st.markdown("**Cooling** h(v) = h_still + (h_30 − h_still)·(v / 30 km/h)ⁿ")
             c = st.columns(3)
             c[0].number_input("h_still (W/m²K)", 1.0, 500.0, step=0.5, key=P + "h_still",
                               help="When stationary: natural convection + radiation.")
-            c[1].number_input("h_30 (W/m²K)", 1.0, 400.0, step=1.0, key=P + "h_30",
+            c[0].checkbox("Fix h_still", key=P + "fix_h_still", help=fix_help)
+            c[1].number_input("h_30 (W/m²K)", 1.0, 500.0, step=1.0, key=P + "h_30",
                               help="Forced convection at 30 km/h.")
+            c[1].checkbox("Fix h_30", key=P + "fix_h_30", help=fix_help)
             c[2].number_input("Exponent n", 0.3, 1.2, step=0.05, key=P + "exponent",
                               help="0.5 laminar … 0.8 turbulent.")
 
@@ -488,10 +506,11 @@ class BrakeEnergySection:
 
             c = st.columns([3, 2, 5])
             c[0].button("Calibrate on selected region", on_click=self._calibrate, type="primary", width="stretch",
-                        help="Fit h_still and the sensor position so the model reproduces the measured trace "
-                             "in the selected region. Pick a stretch that includes stops of a minute or more. "
-                             "h_30 is kept as set: with heat allowed whenever the bike moves, the data can't "
-                             "separate faster cooling at speed from extra braking.")
+                        help="Iterate the unfixed ones of h_still, h_30 and distance from track so the model "
+                             "reproduces the measured trace in the selected region. Pick a stretch that includes "
+                             "stops of a minute or more. Caution with h_30: heat is allowed whenever the bike "
+                             "moves, so faster cooling at speed can be offset by extra braking – if h_30 runs "
+                             "to large values (and the energy jumps), fix it.")
             c[1].button("Reset model", on_click=self._reset, width="stretch")
             msg = st.session_state.get(P + "calib_msg")
             if msg:

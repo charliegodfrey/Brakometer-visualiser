@@ -104,8 +104,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * Braking is computed in `settings_section` (after the offsets, before the map's *Colour by*) via
   `BrakeEnergySection.compute()` → `self.brake_res`, which adds `ride.df["q_brake_W"]` for the map;
   `render(res, err)` later draws the section from that result.
-* `BrakeEnergySection` – model widgets (`bh_*` session keys, changed only in callbacks: *Place sensor for
-  this lag*, *Calibrate on selected region*, *Reset*), inversion on the whole ride via cached
+* `BrakeEnergySection` – model widgets (`bh_*` session keys, changed only in callbacks: *Calibrate on
+  selected region*, *Reset*). Calibration iterates whichever of h_still, h_30, sensor_mm have their *Fix* box
+  (`bh_fix_*`, in DEFAULTS so they're saved in the parameters file) unticked; a result within 2 % of a
+  `CALIBRATABLE` bound gives a warning. h_30 input range 1–500 (= calibration bound). On the sample, all
+  free → h_30 500, sensor 1 mm, energy 60.7 → 93 kJ (the known h_30 runaway); "Place sensor for this lag"
+  was removed, inversion on the whole ride via cached
   `_estimate_brake_heat`, region slice for plots/metrics/events.
 * `AeroSection` – sidebar inputs (`ae_*` keys; mass is the shared sidebar `mass_kg`), weather via cached
   `_fetch_weather`, Chung on the selected region using the braking result returned by

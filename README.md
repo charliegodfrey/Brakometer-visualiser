@@ -49,11 +49,13 @@ when stopped), and the sensor's lag is included. The model is inverted with non-
 squares; braking heat is forced to zero whenever the bike is stationary.
 
 1. Set the rotor geometry in *Disc, sensor & cooling model* (defaults: 160 mm stainless, 6 arms).
-2. Either set the sensor position directly or use **Place sensor for this lag** (~30 s).
+2. Enter the sensor's distance from the braking track and the cooling coefficients you know, and tick
+   **Fix** next to any of h_still, h_30 and the distance that you're sure of.
 3. Select a stretch with a few clear stops and cooling in between, then press **Calibrate on selected
-   region** – this fits the stationary cooling h_still and the sensor position to your data (include stops
-   of a minute or more). h_30 (cooling at speed) is kept as you set it. The total energy depends strongly
-   on these, so they matter more than the exact geometry.
+   region** – this iterates the unfixed ones of h_still, h_30 and the distance from track so the model
+   reproduces your data (include stops of a minute or more). If a value ends at the limit of its range
+   you're warned – h_30 in particular can run away (extra braking can hide faster cooling at speed), so fix
+   it then. The total energy depends strongly on these, so they matter more than the exact geometry.
 4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
    a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.
 
