@@ -66,6 +66,7 @@ def read_fit_messages(path: str | Path | bytes) -> tuple[pd.DataFrame, pd.DataFr
             "altitude": v.get("enhanced_altitude", v.get("altitude")),
             "cadence": v.get("cadence"),
             "heart_rate": v.get("heart_rate"),
+            "temperature": v.get("temperature"),          # the device's own (standard FIT) temperature
         }
         for f in msg.fields:
             if isinstance(f.field, DevField) and f.name not in row and isinstance(f.value, (int, float)):
@@ -87,6 +88,72 @@ def read_fit_messages(path: str | Path | bytes) -> tuple[pd.DataFrame, pd.DataFr
         laps["start"] = pd.to_datetime(laps["start"], utc=True)
         laps = laps.sort_values("start").reset_index(drop=True)
     return df, laps
+
+
+# ---------------------------------------------------------------- syncing two recordings
+def _seconds(ts: pd.Series) -> np.ndarray:
+    return (pd.to_datetime(ts, utc=True) - pd.Timestamp(0, tz="UTC")).dt.total_seconds().to_numpy()
+
+
+def sync_fields(base: pd.DataFrame, other: pd.DataFrame, fields, offset_s: float = 0.0,
+                max_gap_s: float = 5.0) -> pd.DataFrame:
+    """Columns `fields` of `other` (e.g. a phone app's temperature recording) on `base`'s timestamps
+    (e.g. the Garmin's GPS records). other's clock + offset_s = base's clock. Values are interpolated
+    linearly between the two neighbouring samples of other, but left empty where those are more than
+    max_gap_s apart or the base time is outside other's recording; flag-like fields (sensor_ok) take the
+    nearest sample instead."""
+    tb = _seconds(base["timestamp"])
+    to = _seconds(other["timestamp"]) + offset_s
+    out = pd.DataFrame(index=base.index)
+    for f in fields:
+        s = pd.to_numeric(other[f], errors="coerce").to_numpy(float)
+        ok = np.isfinite(s)
+        t, v = to[ok], s[ok]
+        if len(t) < 2:
+            out[f] = np.nan
+            continue
+        j = np.clip(np.searchsorted(t, tb), 1, len(t) - 1)           # t[j-1] <= tb < t[j] (inside)
+        t0, t1 = t[j - 1], t[j]
+        inside = (tb >= t[0]) & (tb <= t[-1]) & (t1 - t0 <= max_gap_s)
+        if f == "sensor_ok":
+            near = np.where(tb - t0 <= t1 - tb, v[j - 1], v[j])
+            vals = near
+        else:
+            vals = np.interp(tb, t, v)
+        out[f] = np.where(inside, vals, np.nan)
+    return out
+
+
+def estimate_clock_offset(base: pd.DataFrame, other: pd.DataFrame, max_shift_s: int = 300) -> tuple[float, float]:
+    """Clock offset (s) to add to `other`'s timestamps so its speed trace lines up best with `base`'s,
+    by cross-correlating 1 s speed series over ±max_shift_s. → (offset_s, correlation); NaN if either
+    file has no speed or they don't overlap."""
+    def series(d):
+        d = d[["timestamp", "speed"]].dropna()
+        if len(d) < 30:
+            return None
+        t = _seconds(d["timestamp"])
+        grid = np.arange(np.ceil(t[0]), np.floor(t[-1]) + 1)
+        return grid, np.interp(grid, t, d["speed"].to_numpy(float))
+    a, b = series(base), series(other)
+    if a is None or b is None:
+        return np.nan, np.nan
+    (ta, va), (tb, vb) = a, b
+    best = (np.nan, -np.inf)
+    for lag in range(-max_shift_s, max_shift_s + 1):
+        lo, hi = max(ta[0], tb[0] + lag), min(ta[-1], tb[-1] + lag)
+        if hi - lo < 60:
+            continue
+        x = va[int(lo - ta[0]):int(hi - ta[0]) + 1]
+        y = vb[int(lo - lag - tb[0]):int(hi - lag - tb[0]) + 1]
+        n = min(len(x), len(y))
+        x, y = x[:n], y[:n]
+        if x.std() == 0 or y.std() == 0:
+            continue
+        r = float(np.corrcoef(x, y)[0, 1])
+        if r > best[1]:
+            best = (float(lag), r)
+    return best if np.isfinite(best[1]) else (np.nan, np.nan)
 
 
 def _haversine_m(lat1, lon1, lat2, lon2):
@@ -121,6 +188,27 @@ class Ride:
         path may also be the raw bytes of a FIT file (then give `name`).
         drop_stale: blank temperatures where the data field flagged sensor_ok == 0."""
         raw, laps = read_fit_messages(path)
+        return cls._from_raw(raw, laps, disc, ambient, drop_stale,
+                             name or (Path(path).stem if not isinstance(path, (bytes, bytearray)) else "ride"))
+
+    @classmethod
+    def from_fits(cls, gps_path, temp_path, disc: str | None = "ext_temp", ambient: str | None = "int_temp",
+                  offset_s: float = 0.0, max_gap_s: float = 5.0, drop_stale: bool = True,
+                  name: str | None = None) -> "Ride":
+        """GPS, speed, power, elevation (and laps) from one FIT file – e.g. the Garmin – and the
+        temperatures from another – e.g. a phone app's – synced by timestamp (see sync_fields).
+        offset_s is added to the temperature file's clock. Every candidate field of the temperature
+        file (temperature_fields) and its sensor_ok is brought across, replacing same-named ones."""
+        raw, laps = read_fit_messages(gps_path)
+        traw = read_fit(temp_path)
+        fields = cls.temperature_fields(traw) + (["sensor_ok"] if "sensor_ok" in traw else [])
+        synced = sync_fields(raw, traw, fields, offset_s, max_gap_s)
+        raw = pd.concat([raw.drop(columns=[f for f in fields if f in raw]), synced], axis=1)
+        nm = name or (Path(gps_path).stem if not isinstance(gps_path, (bytes, bytearray)) else "ride")
+        return cls._from_raw(raw, laps, disc, ambient, drop_stale, nm)
+
+    @classmethod
+    def _from_raw(cls, raw: pd.DataFrame, laps: pd.DataFrame, disc, ambient, drop_stale, name) -> "Ride":
         d = raw.copy()
         t0 = d["timestamp"].iloc[0]
         d["t_min"] = (d["timestamp"] - t0).dt.total_seconds() / 60
@@ -152,9 +240,8 @@ class Ride:
                     print(f"Note: field '{col}' not found. Available: {cls.temperature_fields(raw)}")
                 d[f"{want}_raw"] = np.nan
 
-        return cls(df=d, name=name or (Path(path).stem if not isinstance(path, (bytes, bytearray)) else "ride"),
-                   disc_field=disc if disc in raw else None, amb_field=ambient if ambient in raw else None,
-                   laps=laps)
+        return cls(df=d, name=name, disc_field=disc if disc in raw else None,
+                   amb_field=ambient if ambient in raw else None, laps=laps)
 
     @staticmethod
     def temperature_fields(path_or_df) -> list[str]:
@@ -306,8 +393,9 @@ class Ride:
         if not basemap:
             # Local east/north distances from the start of the ride (equirectangular projection,
             # accurate to well under 0.1 % over the size of a ride).
-            wx_m, wy_m = self.local_xy(w)
-            span_m = max(np.ptp(wx_m), np.ptp(wy_m)) if len(w) else 0.0
+            zw = w if len(w) else full                    # nothing to colour (e.g. no disc data): fit the route
+            wx_m, wy_m = self.local_xy(zw)
+            span_m = max(np.ptp(wx_m), np.ptp(wy_m)) if len(zw) else 0.0
             unit = xy_units or ("km" if span_m > 2000 else "m")     # metres when zoomed in
             k = 1000.0 if unit == "km" else 1.0
             fx, fy = (a / k for a in self.local_xy(full))
@@ -328,7 +416,8 @@ class Ride:
                               "%{customdata[0]:.1f} min · %{customdata[1]:.2f} km ridden<br>"
                               + label + ": %{customdata[2]:.1f}<extra></extra>"))
             # zoom to the selected window (with a margin); the full route stays visible around it
-            x0, x1, y0, y1 = wx.min(), wx.max(), wy.min(), wy.max()
+            zx, zy = (a / k for a in self.local_xy(zw))
+            x0, x1, y0, y1 = zx.min(), zx.max(), zy.min(), zy.max()
             pad = 0.15 * max(x1 - x0, y1 - y0, 20 / k)
             fig.update_layout(height=height, template="plotly_white", showlegend=False,
                               title=f"{self.name} – {label}", meta=dict(xy_unit_m=k),  # metres per axis unit
@@ -349,9 +438,10 @@ class Ride:
             customdata=np.stack([w.loc[ok, "t_min"], w.loc[ok, "dist_km"], c[ok]], axis=-1),
             hovertemplate="%{customdata[0]:.1f} min · %{customdata[1]:.2f} km<br>"
                           + label + ": %{customdata[2]:.1f}<extra></extra>"))
-        # zoom to the selected window
-        lat0, lat1 = w["lat"].min(), w["lat"].max()
-        lon0, lon1 = w["lon"].min(), w["lon"].max()
+        # zoom to the selected window (the whole route if nothing in it can be coloured, e.g. no disc data)
+        zw = w if len(w) else full
+        lat0, lat1 = zw["lat"].min(), zw["lat"].max()
+        lon0, lon1 = zw["lon"].min(), zw["lon"].max()
         # Web-Mercator zoom z shows 512·2^z px per 360° of longitude; fit both directions, with a margin
         coslat = np.cos(np.radians((lat0 + lat1) / 2))
         dlon, dlat = max(lon1 - lon0, 1e-4), max(lat1 - lat0, 1e-4) / coslat

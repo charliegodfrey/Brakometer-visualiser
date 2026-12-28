@@ -59,6 +59,15 @@ squares; braking heat is forced to zero whenever the bike is stationary.
 4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
    a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.
 
+## Temperatures from a second FIT file
+
+If the temperatures were recorded by another device – e.g. an Android app – tick **Temperatures from a
+second FIT file** under *1 · Ride* and upload that file. GPS, speed, power and elevation stay from the main
+file (e.g. the Garmin); the temperature fields are matched onto its timestamps (interpolated, not across
+gaps longer than *Max gap*). If the two clocks differ, set *Clock offset* (added to the temperature file's
+times) – when the temperature file also has speed, the app suggests the offset that lines the two speed
+traces up (**Use ±N s**). The share of GPS records that got a temperature is shown underneath.
+
 ## Braking score and laps
 
 Under *Braking events in region*: the **braking score** – energy dissipated by all brakes ÷ energy delivered

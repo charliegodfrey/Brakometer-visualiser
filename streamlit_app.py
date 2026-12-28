@@ -24,7 +24,7 @@ from aero import FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResult
 from brakeheat import MATERIALS, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from laps import LapDetector, lap_table, rider_energy_kJ
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
-from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride
+from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride, estimate_clock_offset, read_fit
 
 APP_DIR = Path(__file__).resolve().parent
 SAMPLE = APP_DIR / "sample_ride.fit"
@@ -1229,7 +1229,8 @@ class ParameterFile:
         """JSON group → {name in the file: (session-state key, default)}."""
         bh, ae = BrakeEnergySection, AeroSection
         return {
-            "fit_fields": {"disc_field": ("disc_field", "ext_temp"), "ambient_field": ("amb_field", "int_temp")},
+            "fit_fields": {"disc_field": ("disc_field", "ext_temp"), "ambient_field": ("amb_field", "int_temp"),
+                           "temp_file_max_gap_s": ("temp_max_gap_s", 5.0)},
             "sensor_offsets": {"disc_C": ("disc_off", 0.0), "ambient_C": ("amb_off", 0.0)},
             "rider": {"mass_kg": ("mass_kg", 85.0)},
             "disc_model": {k: (bh.P + k, v) for k, v in bh.DEFAULTS.items()},
@@ -1337,6 +1338,7 @@ class RideTempApp:
         self.region: Region | None = None
         self.brake_res: BrakeHeatResult | None = None
         self.brake_err: str | None = None
+        self.temp_name: str | None = None              # second FIT file the temperatures came from
 
     # ------------------------------------------------------------------ data
     @staticmethod
@@ -1349,6 +1351,55 @@ class RideTempApp:
     def _load(data: bytes, name: str, disc: str | None, amb: str | None) -> Ride:
         return Ride.from_fit(data, disc=disc, ambient=amb, name=name)
 
+    @staticmethod
+    @st.cache_data(show_spinner="Syncing the temperature file to the GPS file…")
+    def _load_two(data: bytes, tdata: bytes, name: str, disc: str | None, amb: str | None,
+                  offset_s: float, max_gap_s: float) -> Ride:
+        return Ride.from_fits(data, tdata, disc=disc, ambient=amb, offset_s=offset_s, max_gap_s=max_gap_s,
+                              name=name)
+
+    @staticmethod
+    @st.cache_data(show_spinner="Lining up the two recordings…")
+    def _clock_offset(data: bytes, tdata: bytes) -> tuple[float, float]:
+        return estimate_clock_offset(read_fit(data), read_fit(tdata))
+
+    @staticmethod
+    def _use_offset(value: float):
+        st.session_state["temp_offset_s"] = float(value)
+
+    def temp_file_section(self, data: bytes) -> tuple[bytes, str] | None:
+        """Optional second FIT file holding the temperatures (e.g. a phone app's recording), synced to the
+        GPS file by timestamp. → (bytes, name) of the temperature file, or None to use the GPS file's own."""
+        sb, ss = st.sidebar, st.session_state
+        ss.setdefault("temp_offset_s", 0.0)
+        ss.setdefault("temp_max_gap_s", 5.0)
+        if not sb.checkbox("Temperatures from a second FIT file", key="temp_two",
+                           help="Use the GPS, speed, power and elevation of the file above (e.g. the Garmin) "
+                                "with the temperatures recorded in another FIT file (e.g. an Android app), "
+                                "matched by timestamp."):
+            return None
+        up = sb.file_uploader("Temperature FIT file", type=["fit"], key="temp_fit_upload")
+        c1, c2 = sb.columns(2)
+        c1.number_input("Clock offset (s)", -3600.0, 3600.0, step=1.0, key="temp_offset_s",
+                        help="Added to the temperature file's timestamps. Positive if its clock runs behind "
+                             "the GPS file's.")
+        c2.number_input("Max gap (s)", 1.0, 120.0, step=1.0, key="temp_max_gap_s",
+                        help="Temperatures aren't interpolated across longer gaps in the temperature file.")
+        if up is None:
+            sb.caption("Upload the temperature file – until then the GPS file's own fields are used.")
+            return None
+        tdata = up.getvalue()
+        off, r = self._clock_offset(data, tdata)
+        if np.isfinite(off):
+            c = sb.columns([3, 2], vertical_alignment="center")
+            c[0].caption(f"Speed traces line up best at **{off:+.0f} s** (r = {r:.3f}).")
+            c[1].button(f"Use {off:+.0f} s", on_click=self._use_offset, args=(off,), width="stretch",
+                        disabled=float(ss["temp_offset_s"]) == off)
+        else:
+            sb.caption("The temperature file has no speed to line up with, so the offset can't be estimated – "
+                       "both clocks are usually GPS/network time, so 0 s is a good start.")
+        return tdata, up.name
+
     SOURCES = (UploadSource, GarminSource, SampleSource)
 
     def load_section(self) -> bool:
@@ -1360,20 +1411,39 @@ class RideTempApp:
         if got is None:
             return False
         data, name = got
+        temp = self.temp_file_section(data)
 
         try:
-            fields = self._fields(data)
+            fields = self._fields(temp[0] if temp else data)
         except Exception as e:
             st.error(f"Could not read the FIT file: {e}")
             return False
         opts = ["(none)"] + fields
-        for key, pref in (("disc_field", "ext_temp"), ("amb_field", "int_temp")):
+        # defaults: the Connect IQ names; otherwise (e.g. a phone app's file) disc = its first candidate field
+        for key, pref, fallback in (("disc_field", "ext_temp", fields[0] if fields else "(none)"),
+                                    ("amb_field", "int_temp", "(none)")):
             if st.session_state.get(key) not in opts:
-                st.session_state[key] = pref if pref in opts else "(none)"
+                st.session_state[key] = pref if pref in opts else fallback
         c1, c2 = st.sidebar.columns(2)
         disc = c1.selectbox("Disc field", opts, key="disc_field")
         amb = c2.selectbox("Ambient field", opts, key="amb_field")
-        self.ride = self._load(data, name, None if disc == "(none)" else disc, None if amb == "(none)" else amb)
+        disc, amb = None if disc == "(none)" else disc, None if amb == "(none)" else amb
+        self.temp_name = temp[1] if temp else None
+        if temp:
+            try:
+                self.ride = self._load_two(data, temp[0], name, disc, amb, float(st.session_state["temp_offset_s"]),
+                                           float(st.session_state["temp_max_gap_s"]))
+            except Exception as e:
+                st.error(f"Could not sync the temperature file: {e}")
+                return False
+            matched = self.ride.df["disc_raw"].notna().mean() if disc else np.nan
+            if disc and matched < 0.5:
+                st.sidebar.warning(f"Temperatures matched on only {matched:.0%} of the GPS records – check the "
+                                   "clock offset and that both files are from the same ride.")
+            elif disc:
+                st.sidebar.caption(f"Temperatures matched on {matched:.0%} of the GPS records.")
+        else:
+            self.ride = self._load(data, name, disc, amb)
         self.region = Region(self.ride)
         return True
 
@@ -1625,7 +1695,8 @@ class RideTempApp:
             return
         self.settings_section()
         st.caption(f"**{self.ride.name}** · disc field: `{self.ride.disc_field}` · "
-                   f"ambient field: `{self.ride.amb_field}`")
+                   f"ambient field: `{self.ride.amb_field}`"
+                   + (f" · temperatures from **{self.temp_name}**, synced by timestamp" if self.temp_name else ""))
         self.region_section()
         s = self.settings
         if s.show_map and self.ride.has_gps and s.map_side:

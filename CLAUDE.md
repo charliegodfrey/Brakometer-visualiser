@@ -38,6 +38,14 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 
 ### `ridetemp.Ride`
 * `Ride.from_fit(path_or_bytes, disc="ext_temp", ambient="int_temp", name=None)`
+* `Ride.from_fits(gps_file, temp_file, disc, ambient, offset_s, max_gap_s)` – GPS/speed/power/elevation/laps
+  from one FIT (Garmin), temperatures from another (e.g. an Android app) on the Garmin's timestamps:
+  `sync_fields` interpolates linearly, NaN across gaps > max_gap_s or outside the temp recording;
+  `sensor_ok` nearest-sample. `offset_s` is added to the temp file's clock; `estimate_clock_offset`
+  cross-correlates 1 s speed over ±300 s (needs speed in both). All `temperature_fields` of the temp file
+  come across (replacing same-named Garmin fields). `read_fit` now also keeps the standard record
+  `temperature` field (phone apps may write it there). Tested with a hand-written minimal FIT (timestamp,
+  speed, temperature; 2 s, clock −7 s): offset found exactly (r 0.997), 100 % matched, ≤ 0.7 K.
 * `df` columns: `timestamp`, `t_min` (elapsed min), `dist_km`, `speed_kmh`, `power`, `lat`, `lon`,
   `altitude`, `disc_raw`, `amb_raw` (°C before offsets), plus every FIT/developer field.
   Temperatures are blanked where `sensor_ok == 0`.
@@ -98,6 +106,10 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `Region` – selected range stored **canonically in elapsed minutes**, with zoom history and a
   `version` counter in `st.session_state`. `to_axis`/`from_axis` convert to the plotted axis.
   `nudge(edge, ±1)` moves the start/end by one recorded sample (not added to history).
+* *Temperatures from a second FIT file* (`temp_two`, uploader `temp_fit_upload`, `temp_offset_s`,
+  `temp_max_gap_s`) under the source: works with any source; *Use ±N s* applies the speed-based offset
+  estimate (callback); disc field defaults to the temp file's first candidate when `ext_temp` is absent;
+  the match share is shown (warning < 50 %). Cached `_load_two` / `_clock_offset`.
 * `FitSource` with `UploadSource`, `GarminSource`, `SampleSource` – `render()` returns `(bytes, name)` or None.
   `GarminSource` keeps the API client, activity table, selection and downloaded files in session state
   (key and token in memory only – never written to disk).
