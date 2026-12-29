@@ -21,7 +21,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 from aero import FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResult, Weather
-from brakeheat import MATERIALS, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
+from brakeheat import MATERIALS, AmbientFromDisc, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from laps import LapDetector, lap_table, rider_energy_kJ
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
 from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride, estimate_clock_offset, read_fit
@@ -353,6 +353,7 @@ class BrakeEnergySection:
         "thickness_mm": D.thickness_mm, "sensor_mm": D.sensor_mm, "sensor_tau_s": D.sensor_tau_s,
         "h_still": D.cooling.h_still, "h_30": D.cooling.h_30, "exponent": D.cooling.exponent,
         "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "sensor", "amb_const": 15.0,   # amb_const: per ride
+        "amb_rate": 0.5,                          # "From settled disc": max fall rate (°C/min) counted as settled
         "threshold_W": 30.0,
         # calibration: ticked = fixed (not iterated)
         "fix_h_still": False, "fix_h_30": False, "fix_sensor_mm": False,
@@ -394,12 +395,23 @@ class BrakeEnergySection:
     def inverse_settings(self) -> InverseSettings:
         return InverseSettings(smoothing=float(self._get("smoothing")), constrain=bool(self._get("constrain")))
 
+    def ambient_points(self) -> pd.DataFrame:
+        """'From settled disc' ambient measurements over the whole ride (t_s, amb_C), disc offset applied."""
+        d = self.app.ride.df
+        return AmbientFromDisc(float(self._get("amb_rate"))).measurements(
+            (d["t_min"] * 60).to_numpy(), (d["disc_raw"] + self.app.settings.disc_offset).to_numpy())
+
     def _inputs(self, t_range_min=None):
         """(t_s, v, disc, ambient, altitude) for the whole ride, or one region, with offsets applied."""
         s, r = self.app.settings, self.app.ride
         w = r.window("time", t_range_min, s.disc_offset, s.amb_offset)
-        amb = (w["amb_C"].to_numpy() if self._get("amb_mode") == "sensor" and w["amb_C"].notna().any()
-               else float(self._get("amb_const")))
+        mode = self._get("amb_mode")
+        if mode == "sensor" and w["amb_C"].notna().any():
+            amb = w["amb_C"].to_numpy()
+        elif mode == "disc" and len(pts := self.ambient_points()):
+            amb = AmbientFromDisc.curve(pts, (w["t_min"] * 60).to_numpy())
+        else:
+            amb = float(self._get("amb_const"))
         alt = w["altitude"].to_numpy() if w["altitude"].notna().sum() > 1 else None
         return ((w["t_min"] * 60).to_numpy(), w["speed"].fillna(0).to_numpy(), w["disc_C"].to_numpy(), amb, alt)
 
@@ -500,13 +512,26 @@ class BrakeEnergySection:
             c[1].checkbox("No heat while stationary", key=P + "constrain",
                           help="Forces Q_brake = 0 when the speed is zero (below ~1 km/h). "
                                "Needed for calibration.")
-            amb_opts = ["sensor", "constant"] if r.df["amb_raw"].notna().any() else ["constant"]
+            amb_opts = (["sensor"] if r.df["amb_raw"].notna().any() else []) + ["disc", "constant"]
             if self._get("amb_mode") not in amb_opts:
                 st.session_state[P + "amb_mode"] = "constant"
-            c[2].radio("Ambient", amb_opts, key=P + "amb_mode", horizontal=True,
-                       format_func={"sensor": "Ambient sensor", "constant": "Constant"}.get)
+            c[2].radio("Ambient", amb_opts, key=P + "amb_mode",
+                       format_func={"sensor": "Ambient sensor", "disc": "From settled disc",
+                                    "constant": "Constant"}.get,
+                       help="From settled disc: whenever the disc sensor falls no faster than the rate below "
+                            "(and isn't rising) it's taken to be at air temperature – one measurement per "
+                            "minute of settled time (dots on the chart), joined by a smooth curve.")
+            mode = self._get("amb_mode")
+            if mode == "disc":
+                c[3].number_input("Settled if falling ≤ (°C/min)", 0.01, 10.0, step=0.05, format="%.2f",
+                                  key=P + "amb_rate",
+                                  help="Lower = only a well-settled disc counts (fewer, more accurate "
+                                       "measurements); higher = more measurements, slightly warm-biased.")
+                n = len(self.ambient_points())
+                c[3].caption(f"{n} ambient measurements" if n else
+                             "No settled stretches found – using the constant ambient instead.")
             c[3].number_input("Constant ambient (°C)", -30.0, 50.0, step=0.5, key=P + "amb_const",
-                              disabled=self._get("amb_mode") == "sensor",
+                              disabled=mode != "constant" and not (mode == "disc" and not len(self.ambient_points())),
                               help="Defaults to the coolest spoke reading of the ride.")
 
             c = st.columns([3, 2, 5])
@@ -550,6 +575,15 @@ class BrakeEnergySection:
                                  line=dict(color=RING_COLOUR, width=1.2)), row=1, col=1)
         fig.add_trace(go.Scatter(x=xv, y=f["amb_C"], name="Ambient used",
                                  line=dict(color="#1f77b4", width=1), opacity=0.7), row=1, col=1)
+        if self._get("amb_mode") == "disc":
+            pts = self.ambient_points()
+            pts = pts[pts["t_s"].between(f["t_s"].iloc[0], f["t_s"].iloc[-1])]
+            if len(pts):
+                fig.add_trace(go.Scatter(x=x_values(self.app, pts["t_s"]), y=pts["amb_C"], mode="markers",
+                                         name="Ambient measurement (settled disc)",
+                                         marker=dict(color="#1f77b4", size=7, line=dict(color="white", width=1)),
+                                         hovertemplate="Ambient %{y:.2f} °C<extra>settled disc</extra>"),
+                              row=1, col=1)
         fig.add_trace(go.Scatter(x=xv, y=f["q_W"], name="Q_brake (W)", fill="tozeroy",
                                  line=dict(color=Q_COLOUR, width=1.2)), row=2, col=1)
         power = self._ride_series(f, "power", s.power_avg) if (r.has_power and s.power) else None

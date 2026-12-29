@@ -59,6 +59,13 @@ squares; braking heat is forced to zero whenever the bike is stationary.
 4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
    a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.
 
+**Ambient** (under *Inversion & ambient*): the ambient sensor, a constant, or **From settled disc** –
+whenever the disc sensor is falling no faster than *Settled if falling ≤* (default 0.5 °C/min, slope over
+61 s) and isn't rising, the disc is taken to be at air temperature. Each minute of settled time gives one
+ambient measurement (a dot on the braking chart), and a smooth curve through the dots is the ambient used.
+A lower threshold gives fewer, more accurate points (a disc still cooling at 0.5 °C/min is a little above
+air temperature). With no settled stretches the constant is used.
+
 ## Temperatures from a second FIT file
 
 If the temperatures were recorded by another device – e.g. an Android app – tick **Temperatures from a

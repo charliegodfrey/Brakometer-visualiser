@@ -251,6 +251,59 @@ class InverseSettings:
     pad_s: int = 1                 # keep heat allowed this long into / out of each stop
 
 
+@dataclass(frozen=True)
+class AmbientFromDisc:
+    """Ambient temperature read off the disc sensor itself whenever it has settled: wherever the sensor
+    falls at no more than `max_fall_C_per_min` (and isn't rising), it is taken to be at air temperature.
+    One measurement per `block_s` of settled time (the mean sensor temperature over that block); a smooth
+    monotone curve (PCHIP) through the measurements gives the ambient at every time, held flat before the
+    first and after the last. The slope is a Savitzky–Golay derivative over `window_s` on a 1 s grid."""
+    max_fall_C_per_min: float = 0.5
+    window_s: int = 61
+    block_s: float = 60.0
+    min_run_s: float = 20.0           # settled stretches shorter than this are ignored
+    rise_tol_C_per_min: float = 0.05  # sensor noise: a hair of rise still counts as settled
+
+    def measurements(self, t_s, disc_C) -> pd.DataFrame:
+        """→ DataFrame t_s, amb_C (one row per ambient measurement)."""
+        from scipy.signal import savgol_filter
+        t_s, y = np.asarray(t_s, float), np.asarray(disc_C, float)
+        ok = np.isfinite(t_s) & np.isfinite(y)
+        if ok.sum() < self.window_s:
+            return pd.DataFrame(columns=["t_s", "amb_C"])
+        t, y = t_s[ok], y[ok]
+        grid = np.arange(np.ceil(t[0]), t[-1] + 1e-9, 1.0)
+        j = np.clip(np.searchsorted(t, grid), 1, len(t) - 1)
+        have = (t[j] - t[j - 1] <= 5.0) | np.isin(grid, t)                    # no data across longer gaps
+        yg = np.interp(grid, t, y)
+        w = self.window_s + (self.window_s + 1) % 2                          # odd
+        slope = savgol_filter(yg, w, 2, deriv=1) * 60                        # °C/min
+        settled = have & (slope >= -self.max_fall_C_per_min) & (slope <= self.rise_tol_C_per_min)
+        settled[: w // 2] = settled[-(w // 2):] = False                      # edges: slope unreliable
+        rows = []
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], settled.astype(int), [0]])))
+        for a, b in zip(edges[::2], edges[1::2]):                            # settled run grid[a:b]
+            if b - a < self.min_run_s:
+                continue
+            n = max(1, int(round((b - a) / self.block_s)))
+            for blk in np.array_split(np.arange(a, b), n):
+                rows.append((float(grid[blk].mean()), float(yg[blk].mean())))
+        return pd.DataFrame(rows, columns=["t_s", "amb_C"])
+
+    @staticmethod
+    def curve(points: pd.DataFrame, t_s) -> np.ndarray:
+        """Ambient at times t_s from the measurements (PCHIP through them, flat outside)."""
+        t_s = np.asarray(t_s, float)
+        if len(points) == 0:
+            return np.full(len(t_s), np.nan)
+        if len(points) == 1:
+            return np.full(len(t_s), float(points["amb_C"].iloc[0]))
+        from scipy.interpolate import PchipInterpolator
+        p = points.sort_values("t_s")
+        tp, yp = p["t_s"].to_numpy(), p["amb_C"].to_numpy()
+        return PchipInterpolator(tp, yp, extrapolate=False)(np.clip(t_s, tp[0], tp[-1]))
+
+
 @dataclass
 class BrakeHeatResult:
     """Everything on a uniform 1 s grid. frame columns:

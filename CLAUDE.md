@@ -73,6 +73,12 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   to be fitted (energy within ~2 %). h_still input and calibration range 1/2–500 W/m²K. Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
   h_still 40, h_30 124 W/m²K, smoothing λ 0.1 (→ peak lag ≈ 17 s at 20 km/h, 27 s stationary). Constant
   ambient defaults to the ride's coolest disc reading.
+* `AmbientFromDisc(max_fall_C_per_min=0.5)`: ambient from the disc itself – 1 s grid, Savitzky–Golay slope
+  over 61 s, settled where −thr ≤ slope ≤ +0.05 °C/min (runs ≥ 20 s, not across gaps > 5 s); one point per
+  60 s of settled run (mean temp); `curve()` = PCHIP through the points, flat outside. App: ambient mode
+  `"disc"` ("From settled disc", threshold `bh_amb_rate`, in the parameters file), dots on the braking chart,
+  falls back to the constant with no points. Synthetic ride, ambient drifting 10→13 °C: curve error median
+  0.02 K, max 0.11 K; sample ride 7 points, energy 60.4 vs 60.7 kJ with the ambient sensor.
 * `events()` compares disc energy with the drop in ½mv² + mgh to the lowest point in the event
   (`disc_share` ≈ 0.7 for a front disc on a hard stop). Peak powers are smeared ~5–10 s; energies are robust.
 * The repo's `sample_ride.fit` has an almost lag-free disc trace (calibration puts the sensor at ~1 mm).
