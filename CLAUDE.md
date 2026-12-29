@@ -154,8 +154,13 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * Braking events part also has: **braking score** for the region = all-brakes energy ÷ rider energy (all
   brakes = front disc ÷ the Chung fudge factor `ae_front_share`; rider energy at the cranks, gaps > 5 s count
   as 0); **Laps** – `Ride.laps` (FIT `lap` messages → start_min/end_min; default source when ≥ 2) or
-  auto-detect (`lap_*` keys: start/finish = first GPS fix at region or ride start, radius, leave-by distance,
-  shortest lap). `st.data_editor` with a *Show* tick per lap (key hashes the lap set) → lap chart: lap time,
+  auto-detect (`lap_*` keys: start/finish `lap_ref` = **auto** (default) / region start / ride start, radius,
+  leave-by distance, shortest lap). `LapDetector.track` resamples GPS to 1 s (gaps ≤ 15 s filled – smart
+  recording), passes = runs within radius between excursions beyond leave-by, boundary at closest approach,
+  passes < shortest lap apart merged. `auto_point` tries points every 40 m along the route (≤ 400) and keeps
+  the one with the most laps, then the most even lap times (cached `_auto_lap_point`). The old default
+  (region start = ride start for the full ride, usually home – off the loop) found 0–1 laps; auto finds all
+  5 on a home→loop→home synthetic ride at 1–8 s sampling, 40 laps in 0.13 s. `st.data_editor` with a *Show* tick per lap (key hashes the lap set) → lap chart: lap time,
   mean pedal power, mean all-brakes power (right axis). Synthetic 5-lap loop: laps found exactly, disc
   energy per lap matches ½·m·0.7·Δv².
 * `ParameterFile` – sidebar *Save parameters (.json)* / *Load parameters (.json)* (uploader under section 1,

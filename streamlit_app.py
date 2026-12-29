@@ -329,6 +329,11 @@ RING_COLOUR = "#9467bd"
 FIT_COLOUR = "#111111"
 
 
+@st.cache_data(show_spinner="Finding laps…", max_entries=16)
+def _auto_lap_point(track: pd.DataFrame, det: LapDetector):
+    return det.auto_point(track)
+
+
 @st.cache_data(show_spinner="Solving the inverse heat problem…", max_entries=8)
 def _estimate_brake_heat(t_s: np.ndarray, v_ms: np.ndarray, disc_C: np.ndarray, amb, alt,
                          model: DiscModel, inv: InverseSettings) -> BrakeHeatResult:
@@ -578,7 +583,7 @@ class BrakeEnergySection:
         return fig
 
     # ------------------------------------------------------------------ braking score and laps
-    LAP_DEFAULTS = {"lap_source": "auto", "lap_ref": "region", "lap_radius": 25.0, "lap_away": 150.0,
+    LAP_DEFAULTS = {"lap_source": "auto", "lap_ref": "auto", "lap_radius": 25.0, "lap_away": 150.0,
                     "lap_min_s": 60.0}
 
     @staticmethod
@@ -622,21 +627,32 @@ class BrakeEnergySection:
                    format_func={"recorded": f"FIT file ({n_rec})", "auto": "Auto-detect (GPS)"}.get)
         if ss["lap_source"] == "recorded":
             return rec[["start_min", "end_min"]].reset_index(drop=True)
-        c[1].selectbox("Start/finish point", ["region", "ride"], key="lap_ref",
-                       format_func={"region": "Start of region", "ride": "Start of ride"}.get,
-                       help="Laps are counted each time you pass this point. To use your own start line, "
-                            "select a region that begins there.")
+        c[1].selectbox("Start/finish point", ["auto", "region", "ride"], key="lap_ref",
+                       format_func={"auto": "Automatic", "region": "Start of region", "ride": "Start of ride"}.get,
+                       help="Laps are counted each time you pass this point. Automatic: the point on the route "
+                            "you passed most often (with the most even lap times) – on the loop, wherever the "
+                            "ride starts. To use your own start line, choose *Start of region* and select a "
+                            "region that begins there.")
         c[2].number_input("Radius (m)", 5.0, 300.0, step=5.0, key="lap_radius",
                           help="How close to the point counts as passing it.")
         c[3].number_input("Leave by (m)", 20.0, 5000.0, step=10.0, key="lap_away",
                           help="How far away you must go before the next pass counts.")
         c[4].number_input("Shortest lap (s)", 10.0, 7200.0, step=10.0, key="lap_min_s")
-        g = r.df.dropna(subset=["lat", "lon"])
-        t_ref = self.app.region.t_range[0] if ss["lap_ref"] == "region" else 0.0
-        ref = g[g["t_min"] >= t_ref - 1e-9]
-        ref = ref.iloc[0] if len(ref) else g.iloc[-1]
         det = LapDetector(float(ss["lap_radius"]), float(ss["lap_away"]), float(ss["lap_min_s"]))
-        return det.laps(r.df, float(ref["lat"]), float(ref["lon"]))
+        if ss["lap_ref"] == "auto":
+            found = _auto_lap_point(r.df[["t_min", "lat", "lon"]], det)
+            if found is None:
+                st.caption("No point on the route is passed more than once, so there are no laps to find.")
+                return pd.DataFrame(columns=["start_min", "end_min"])
+            lat, lon, n = found
+            st.caption(f"Start/finish found automatically: the point passed most often ({n + 1} passes).")
+        else:
+            g = r.df.dropna(subset=["lat", "lon"])
+            t_ref = self.app.region.t_range[0] if ss["lap_ref"] == "region" else 0.0
+            ref = g[g["t_min"] >= t_ref - 1e-9]
+            ref = ref.iloc[0] if len(ref) else g.iloc[-1]
+            lat, lon = float(ref["lat"]), float(ref["lon"])
+        return det.laps(r.df, lat, lon)
 
     def laps_section(self, res: BrakeHeatResult):
         st.markdown("**Laps**")

@@ -74,8 +74,9 @@ Under *Braking events in region*: the **braking score** – energy dissipated by
 by the rider over the selected region (all brakes = front disc energy ÷ the fudge factor in section 6).
 
 **Laps**: the laps recorded in the FIT file (lap button / auto-lap), or auto-detected from GPS as passes
-through a start/finish point (the start of the selected region, or of the ride – select a region starting on
-your start line). The table gives lap time, distance, speed, rider and braking energy, time-averaged pedal
+through a start/finish point – found automatically (the point on the route passed most often, so it works
+even when the ride starts away from the loop), or the start of the selected region (select a region
+starting on your own start line) or of the ride. The table gives lap time, distance, speed, rider and braking energy, time-averaged pedal
 and braking power and the braking score per lap; tick *Show* to choose which laps appear in the chart of
 lap time and mean powers against lap number.
 
