@@ -38,6 +38,8 @@ class LapDetector:
     radius_m: float = 25.0
     min_away_m: float = 150.0
     min_lap_s: float = 60.0
+    same_direction: bool = True   # count only passes in the same direction (out-and-back laps, approach roads)
+    HEADING_S = 5                 # direction of travel from the track ±5 s around the closest approach
 
     MAX_FILL_S = 15.0        # GPS gaps up to this long are filled at 1 s (smart recording); longer stay gaps
 
@@ -55,9 +57,10 @@ class LapDetector:
         grid = grid[keep]
         return grid / 60, np.interp(grid, ts, g["lat"].to_numpy()), np.interp(grid, ts, g["lon"].to_numpy())
 
-    def _passes(self, t, dist) -> np.ndarray:
+    def _passes(self, t, dist, x=None, y=None) -> np.ndarray:
         """Elapsed minutes of closest approach for each pass (each pass once): a pass is a run of points
-        within radius_m, counted only after the rider has been more than min_away_m away."""
+        within radius_m, counted only after the rider has been more than min_away_m away. With x, y (m) and
+        same_direction, only passes in the commoner direction of travel are kept (ties: the first pass's)."""
         state = np.where(dist <= self.radius_m, 1, np.where(dist > self.min_away_m, 2, 0))
         nz = np.flatnonzero(state)
         if not len(nz):
@@ -65,13 +68,20 @@ class LapDetector:
         s = state[nz]
         # a pass = consecutive 'within' entries in the non-zero sequence (an excursion beyond min_away ends it)
         brk = np.flatnonzero(np.diff(s) != 0) + 1
-        out = []
+        ks = []
         for run in np.split(np.arange(len(s)), brk):
             if s[run[0]] == 1:
                 i0, i1 = nz[run[0]], nz[run[-1]]
-                k = i0 + int(np.argmin(dist[i0:i1 + 1]))
-                out.append(t[k])
-        return np.asarray(out)
+                ks.append(i0 + int(np.argmin(dist[i0:i1 + 1])))
+        ks = np.asarray(ks, int)
+        if self.same_direction and x is not None and len(ks) > 1:
+            h = self.HEADING_S
+            a, b = np.clip(ks - h, 0, len(x) - 1), np.clip(ks + h, 0, len(x) - 1)
+            d = np.stack([x[b] - x[a], y[b] - y[a]], axis=1)
+            d /= np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-9)[:, None]
+            same = d @ d[0] >= 0                                   # same half-plane as the first pass
+            ks = ks[same] if same.sum() >= (~same).sum() else ks[~same]
+        return t[ks]
 
     def boundaries(self, df: pd.DataFrame, ref_lat: float, ref_lon: float) -> np.ndarray:
         """Elapsed minutes at which the rider passes closest to the start/finish point (each pass once);
@@ -82,7 +92,7 @@ class LapDetector:
         x = EARTH_R * np.cos(np.radians(ref_lat)) * np.radians(lon - ref_lon)
         y = EARTH_R * np.radians(lat - ref_lat)
         kept = []
-        for b in self._passes(t, np.hypot(x, y)):
+        for b in self._passes(t, np.hypot(x, y), x, y):
             if not kept or (b - kept[-1]) * 60 >= self.min_lap_s:
                 kept.append(b)
         return np.asarray(kept)
@@ -107,7 +117,7 @@ class LapDetector:
         best, best_key = None, None
         for i in cand:
             b = []
-            for p in self._passes(t, np.hypot(x - x[i], y - y[i])):
+            for p in self._passes(t, np.hypot(x - x[i], y - y[i]), x, y):
                 if not b or (p - b[-1]) * 60 >= self.min_lap_s:
                     b.append(p)
             n = len(b) - 1

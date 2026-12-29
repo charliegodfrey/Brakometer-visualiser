@@ -583,7 +583,7 @@ class BrakeEnergySection:
         return fig
 
     # ------------------------------------------------------------------ braking score and laps
-    LAP_DEFAULTS = {"lap_source": "auto", "lap_ref": "auto", "lap_radius": 25.0, "lap_away": 150.0,
+    LAP_DEFAULTS = {"lap_source": "auto", "lap_ref": "auto", "lap_radius": 25.0, "lap_away": 150.0, "lap_same_dir": True,
                     "lap_min_s": 60.0}
 
     @staticmethod
@@ -638,7 +638,11 @@ class BrakeEnergySection:
         c[3].number_input("Leave by (m)", 20.0, 5000.0, step=10.0, key="lap_away",
                           help="How far away you must go before the next pass counts.")
         c[4].number_input("Shortest lap (s)", 10.0, 7200.0, step=10.0, key="lap_min_s")
-        det = LapDetector(float(ss["lap_radius"]), float(ss["lap_away"]), float(ss["lap_min_s"]))
+        c[0].checkbox("Same direction only", key="lap_same_dir",
+                      help="Count a pass only when you go through the point in the same direction as most "
+                           "passes – otherwise an out-and-back lap counts twice.")
+        det = LapDetector(float(ss["lap_radius"]), float(ss["lap_away"]), float(ss["lap_min_s"]),
+                          bool(ss["lap_same_dir"]))
         if ss["lap_ref"] == "auto":
             found = _auto_lap_point(r.df[["t_min", "lat", "lon"]], det)
             if found is None:
@@ -668,6 +672,7 @@ class BrakeEnergySection:
         tab.insert(3, "lap_time", [f"{int(t // 60)}:{t % 60:04.1f}" for t in tab["time_s"]])
         ss = st.session_state
         sig = abs(hash((self.app.ride.name, ss["lap_source"], ss["lap_ref"], ss["lap_radius"], ss["lap_away"],
+                        ss.get("lap_same_dir"),
                         ss["lap_min_s"], self.app.region.version if ss["lap_ref"] == "region" else 0,
                         tuple(np.round(laps["start_min"], 4)))))
         nf = st.column_config.NumberColumn

@@ -157,7 +157,10 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   auto-detect (`lap_*` keys: start/finish `lap_ref` = **auto** (default) / region start / ride start, radius,
   leave-by distance, shortest lap). `LapDetector.track` resamples GPS to 1 s (gaps ≤ 15 s filled – smart
   recording), passes = runs within radius between excursions beyond leave-by, boundary at closest approach,
-  passes < shortest lap apart merged. `auto_point` tries points every 40 m along the route (≤ 400) and keeps
+  passes < shortest lap apart merged. **Same direction only** (`lap_same_dir`, default on): heading at each
+  pass from the track ±5 s; passes in the half-plane of the first pass vs the rest, the larger group is kept
+  – an out-and-back lap otherwise counts twice (synthetic: 9 half-laps → 4 laps of 225 s; the auto point lands
+  mid-road, so the first out-leg / last back-leg are partial and not counted). Loops unaffected (5/5). `auto_point` tries points every 40 m along the route (≤ 400) and keeps
   the one with the most laps, then the most even lap times (cached `_auto_lap_point`). The old default
   (region start = ride start for the full ride, usually home – off the loop) found 0–1 laps; auto finds all
   5 on a home→loop→home synthetic ride at 1–8 s sampling, 40 laps in 0.13 s. `st.data_editor` with a *Show* tick per lap (key hashes the lap set) → lap chart: lap time,

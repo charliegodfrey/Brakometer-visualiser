@@ -76,7 +76,8 @@ by the rider over the selected region (all brakes = front disc energy ÷ the fud
 **Laps**: the laps recorded in the FIT file (lap button / auto-lap), or auto-detected from GPS as passes
 through a start/finish point – found automatically (the point on the route passed most often, so it works
 even when the ride starts away from the loop), or the start of the selected region (select a region
-starting on your own start line) or of the ride. The table gives lap time, distance, speed, rider and braking energy, time-averaged pedal
+starting on your own start line) or of the ride. *Same direction only* (on by default) counts a pass only
+when you go through the point the same way as most passes, so an out-and-back lap isn't counted twice. The table gives lap time, distance, speed, rider and braking energy, time-averaged pedal
 and braking power and the braking score per lap; tick *Show* to choose which laps appear in the chart of
 lap time and mean powers against lap number.
 
