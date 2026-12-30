@@ -26,7 +26,8 @@ The measured sensor rise depends linearly on the unknown Q_brake history:  y = y
 Inverting G is ill-posed (diffusion smears fast changes), so q is found by regularised,
 non-negative least squares
       min_q ‖W(G q + y_free − y_meas)‖² + λ‖D q‖²      subject to  q ≥ 0
-over a moving horizon (e.g. 600 s windows, keeping the first 400 s of each), carrying the model
+with q = 0 while the bike is stationary and while the measured trace shows the disc just cooling down
+(FreeCooling), over a moving horizon (e.g. 600 s windows, keeping the first 400 s of each), carrying the model
 state from one window to the next. D is a first-difference operator (smoothness) and λ is given
 relative to the size of G so the same value works for any rotor.
 
@@ -249,6 +250,82 @@ class InverseSettings:
     constrain: bool = True
     v_stop_ms: float = 0.3         # slower than this (≈1 km/h, GPS noise) counts as stationary
     pad_s: int = 1                 # keep heat allowed this long into / out of each stop
+    # No braking heat while the measured trace shows the disc simply cooling down (see FreeCooling).
+    # Without it, smoothing and small model errors leak heat into the minutes after each braking event.
+    block_cooling: bool = True
+
+
+@dataclass(frozen=True)
+class FreeCooling:
+    """Finds where the disc is just cooling down, from the measured trace alone (no thermal model).
+
+    A disc without braking heat falls at a rate −θ'/θ that depends on speed only. That curve,
+    r(v) = r_still + (r_30 − r_still)(v / 30 km/h)^n, is fitted to the ride's own falling stretches,
+    dropping those that fall too slowly (brake dragging). Heat is then needed only where the sensor, over the
+    next `ahead_s` seconds, rises or falls clearly slower than that: θ' + slack·r(v)·θ > tol.
+    Looking ahead lets heat start before the lagging sensor responds."""
+    ahead_s: int = 5
+    slack: float = 0.6                # falling at ≥ this fraction of the free rate = free cooling
+    tol_K_per_s: float = 0.05         # sensor noise / drifting ambient
+    min_heat_s: int = 4               # shorter heating runs are glitches (late sensor packets)
+    tail_s: int = 2                   # looking ahead sees the release this much early
+    min_rise_K: float = 3.0           # the rate curve is fitted on θ above this
+    exponent: float = 0.7
+
+    def _slope(self, theta: np.ndarray) -> np.ndarray:
+        """Least-squares slope (K/s) over samples k … k + ahead_s."""
+        n = self.ahead_s + 1
+        w = np.arange(n) - (n - 1) / 2
+        padded = np.concatenate([theta, np.full(n - 1, theta[-1])])
+        return np.correlate(padded, w / np.sum(w ** 2), mode="valid")
+
+    def rate(self, v_ms, theta, slope) -> tuple[float, float] | None:
+        """(r_still, r_30) in 1/s, or None without enough cooling in the data."""
+        ok = (theta > self.min_rise_K) & (slope < 0)
+        if ok.sum() < 30:
+            return None
+        r = -slope[ok] / theta[ok]
+        x = (np.clip(v_ms[ok], 0, None) / (30 * KMH)) ** self.exponent
+        A = np.column_stack([np.clip(1 - x, 0, None), x])
+        r30 = float(np.quantile(r[x > 0.4], 0.75)) if (x > 0.4).sum() >= 10 else float(np.quantile(r, 0.75))
+        coef = np.array([0.15 * r30, r30])
+        for _ in range(20):
+            keep = r > self.slack * (A @ coef)
+            if keep.sum() < 20:
+                return None
+            # weak pull to the starting ratio, for rides without any stops
+            ridge = np.sqrt(3.0) * np.array([1.0, -0.15])
+            new, _ = nnls(np.vstack([A[keep], ridge]), np.concatenate([r[keep], [0.0]]))
+            if np.allclose(new, coef, rtol=1e-3, atol=1e-6):
+                break
+            coef = new
+        return float(coef[0]), float(coef[1])
+
+    def heating(self, v_ms, theta, lead_s: int = 0) -> np.ndarray:
+        """True on the 1 s grid where braking heat is needed. lead_s: extra seconds allowed before each
+        rise (a sensor far from the track responds late). Everything is True if there isn't enough cooling
+        to learn the free rate from; missing samples count as heating (unknown)."""
+        theta = np.asarray(theta, float)
+        have = np.isfinite(theta)
+        if have.sum() < 30:
+            return np.ones(len(theta), bool)
+        k = np.arange(len(theta))
+        th = np.interp(k, k[have], theta[have])
+        slope = self._slope(th)
+        full = np.convolve(~have, np.ones(self.ahead_s + 1), mode="full")[self.ahead_s:] < 0.5   # no gap ahead
+        fit = self.rate(np.asarray(v_ms, float)[full], th[full], slope[full])
+        if fit is None:
+            return np.ones(len(theta), bool)
+        x = (np.clip(v_ms, 0, None) / (30 * KMH)) ** self.exponent
+        r = fit[0] + (fit[1] - fit[0]) * x
+        hot = slope + self.slack * r * np.clip(th, 0, None) > self.tol_K_per_s
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], hot.astype(int), [0]])))
+        for a, b in zip(edges[::2], edges[1::2]):
+            if b - a < self.min_heat_s:
+                hot[a:b] = False
+            else:
+                hot[max(a - lead_s, 0):b + self.tail_s] = True
+        return hot | ~have
 
 
 @dataclass(frozen=True)
@@ -410,25 +487,31 @@ class BrakeHeatEstimator:
 
     # ---------------------------------------------------------------- one window
     @staticmethod
-    def _response(table: StepTable, idx, x0, c):
-        """Free response and the response matrix G (rows: y_1..y_W, cols: q_0..q_{W-1})."""
+    def _response(table: StepTable, idx, x0, c, allowed):
+        """Free response and the response matrix G (rows: y_1..y_W, cols: q_0..q_{W-1}). Columns where
+        heat isn't allowed are left at zero (they're never used)."""
         W, n = len(idx), len(x0)
-        S = np.zeros((n, W))
+        cols = np.flatnonzero(allowed)
+        S = np.zeros((n, len(cols)))
         G = np.zeros((W, W))
+        m = 0                                             # heat pulses started so far
         free = np.empty(W)
         x = x0.copy()
         for i, j in enumerate(idx):
             P = table.Phi[j]
-            if i:
-                S[:, :i] = P @ S[:, :i]
-            S[:, i] = table.Gam[j]
+            if m:
+                S[:, :m] = P @ S[:, :m]
+            if allowed[i]:
+                S[:, m] = table.Gam[j]
+                m += 1
             x = P @ x
-            G[i, : i + 1] = c @ S[:, : i + 1]
+            G[i, cols[:m]] = c @ S[:, :m]
             free[i] = c @ x
         return free, G
 
-    def _solve_window(self, G, r, w, free):
-        """Non-negative, smoothed least squares for one window; q is fixed at 0 where free is False."""
+    def _solve_window(self, G, r, w, free, cooling=None):
+        """Non-negative, smoothed least squares for one window; q is fixed at 0 where free is False.
+        The step down to zero at the start of a `cooling` stretch isn't penalised."""
         W = G.shape[1]
         q = np.zeros(W)
         if not free.any() or not w.any():
@@ -437,8 +520,11 @@ class BrakeHeatEstimator:
         nf = int(free.sum())
         scale = max(float(np.sum(Gw ** 2)) / nf, 1e-30)
         lam = self.settings.smoothing * scale
-        D = np.diff(np.eye(W), axis=0)[:, free]           # still penalises jumps from a fixed zero
-        D = D[np.abs(D).sum(axis=1) > 0]
+        D = np.diff(np.eye(W), axis=0)[:, free]           # still penalises jumps to a standstill's zero
+        use = np.abs(D).sum(axis=1) > 0
+        if cooling is not None:
+            use &= ~cooling[1:]
+        D = D[use]
         A = np.vstack([Gw, np.sqrt(lam) * D, np.sqrt(1e-3 * lam) * np.eye(nf)])
         b = np.concatenate([r[w], np.zeros(len(D) + nf)])
         q[free], _ = nnls(A, b, maxiter=50 * nf)
@@ -452,9 +538,16 @@ class BrakeHeatEstimator:
             ok = pd.Series(ok).rolling(2 * s.pad_s + 1, center=True, min_periods=1).max().to_numpy() > 0
         return ok
 
+    def lead_s(self) -> int:
+        """Seconds by which heat precedes a visible rise at the sensor (5 % of its peak, short pulse)."""
+        r = self.model.pulse_response(20.0, pulse_s=1.0, duration_s=120.0, dt=0.5)
+        y = r["sensor_K"].to_numpy()
+        return int(r["t_s"].iloc[int(np.argmax(y > 0.05 * y.max()))])
+
     # ---------------------------------------------------------------- whole ride
-    def estimate(self, t_s, speed_ms, sensor_C, ambient_C=None, altitude_m=None) -> BrakeHeatResult:
-        """t_s: sample times (s), speed_ms (m/s), sensor_C (°C, NaN where missing), ambient_C (°C array,
+    def estimate(self, t_s, speed_ms, sensor_C, ambient_C=None, altitude_m=None,
+                 heating=None) -> BrakeHeatResult:
+        """heating: optional mask (1 s grid) replacing the FreeCooling one. t_s: sample times (s), speed_ms (m/s), sensor_C (°C, NaN where missing), ambient_C (°C array,
         scalar or None). altitude_m (optional) is resampled into frame['altitude_m'] for events()."""
         s, m = self.settings, self.model
         grid, v, ymeas, amb = self._grid(t_s, speed_ms, sensor_C, ambient_C)
@@ -465,6 +558,10 @@ class BrakeHeatEstimator:
             a = pd.Series(np.asarray(altitude_m, float)).interpolate(limit_direction="both").to_numpy()
             alt = np.interp(grid, np.asarray(t_s, float), a)
         allowed = self.may_brake(v) if s.constrain else np.ones(n_t, bool)
+        cooling = np.zeros(n_t, bool)
+        if s.block_cooling:
+            cooling = ~(FreeCooling().heating(v, y, self.lead_s()) if heating is None else heating)
+            allowed = allowed & ~cooling
         table = StepTable(m, 1.0)
         idx = table.index(v)                              # step k uses the speed at k
         c = m.output
@@ -477,10 +574,10 @@ class BrakeHeatEstimator:
         while k0 < n_t - 1:
             k1 = min(k0 + W, n_t - 1)                     # q_k0..q_{k1-1} → y_{k0+1}..y_k1
             steps = idx[k0:k1]
-            free, G = self._response(table, steps, x, c)
+            free, G = self._response(table, steps, x, c, allowed[k0:k1])
             r = y[k0 + 1:k1 + 1] - free
             w = np.isfinite(r)
-            q = self._solve_window(G, np.nan_to_num(r), w, allowed[k0:k1])
+            q = self._solve_window(G, np.nan_to_num(r), w, allowed[k0:k1], cooling[k0:k1])
             n_keep = len(steps) if k1 == n_t - 1 else min(keep, len(steps))
             for i in range(n_keep):
                 j = steps[i]
@@ -505,7 +602,7 @@ class BrakeHeatEstimator:
         return BrakeHeatResult(frame, m, s, rms, m.lag_s(max(v_typ, 1.0)))
 
     # ---------------------------------------------------------------- self-calibration
-    CALIBRATABLE = {"h_still": (2.0, 500.0), "h_30": (10.0, 500.0), "sensor_mm": (1.0, None),
+    CALIBRATABLE = {"h_still": (2.0, 500.0), "h_30": (10.0, 500.0), "sensor_mm": (0.5, None),
                     "sensor_tau_s": (0.5, 30.0)}
 
     @staticmethod
@@ -519,22 +616,31 @@ class BrakeHeatEstimator:
         return getattr(model.cooling, name) if name in ("h_still", "h_30", "exponent") else getattr(model, name)
 
     def calibrate(self, t_s, speed_ms, sensor_C, ambient_C=None, altitude_m=None,
-                  params=("h_still", "sensor_mm"), max_evals: int = 120,
+                  params=("h_still", "h_30", "sensor_mm"), max_evals: int = 160,
                   progress=None) -> tuple[DiscModel, pd.DataFrame]:
-        """Fit cooling and sensor parameters so the model, driven by the recovered Q, reproduces the
-        measured sensor trace. The constraint forbids heat while stationary, so cooling during stops
-        must be explained by h_still and the spoke alone; while moving, a model that cools too slowly
-        can hide behind phantom heat, so h_30 is NOT identifiable this way (fitting it runs away to
-        large values) and is left out by default. Include stops of a minute or more in the region.
-        Use a stretch with several clear stops and cooling periods. Returns (model, history)."""
-        from scipy.optimize import minimize
+        """Fit cooling and sensor position so the model reproduces the measured trace with heat only where
+        the disc isn't freely cooling (FreeCooling, from the data alone). After each braking event the model
+        must then follow the whole decay by itself: decays at speed fix h_30, decays at low speed or
+        standstill h_still, and the shape around the peak the sensor position. (Allowing heat whenever the
+        bike moves leaves h_30 undetermined: extra heat hides faster cooling.)
+
+        Robust (soft-L1) least squares on log-parameters, from two starting sensor positions, with light
+        smoothing so that λ doesn't bias the result. Returns (model, history); history's `cost` is what
+        is minimised, and its lowest row is the returned model."""
+        from scipy.optimize import least_squares
         if not self.settings.constrain:
             raise ValueError("Calibration needs settings.constrain=True.")
-        base = self.model
-        x0 = np.log([self.get_param(base, p) for p in params])
+        base, params = self.model, tuple(params)
+        inv = replace(self.settings, block_cooling=True, smoothing=min(self.settings.smoothing, 1e-3))
         lo = np.log([self.CALIBRATABLE[p][0] for p in params])
         hi = np.log([self.CALIBRATABLE[p][1] or base.spoke_length_mm for p in params])
-        hist = []
+        _, v, ys, amb = self._grid(t_s, speed_ms, sensor_C, ambient_C)
+        th = ys - amb
+        cool = ~FreeCooling().heating(v, th)
+        if (cool & (th > 3.0)).sum() < 30:
+            raise ValueError("No clear cooling after braking in this region – select one or more braking events "
+                             "including the minute or so after each.")
+        hist, best = [], None
 
         def build(z):
             mdl = base
@@ -542,20 +648,39 @@ class BrakeHeatEstimator:
                 mdl = self.with_param(mdl, p, float(val))
             return mdl
 
-        def cost(z):
+        def residuals(z, heating):
             mdl = build(z)
-            r = BrakeHeatEstimator(mdl, self.settings).estimate(t_s, speed_ms, sensor_C, ambient_C, altitude_m)
-            pen = float(np.sum(np.clip(z - hi, 0, None) ** 2 + np.clip(lo - z, 0, None) ** 2))
+            r = BrakeHeatEstimator(mdl, inv).estimate(t_s, speed_ms, sensor_C, ambient_C, heating=heating)
+            e = (r.frame["fit_C"] - r.frame["sensor_C"]).to_numpy()
+            e = np.nan_to_num(e) / self.ROBUST_K
             hist.append({**{p: self.get_param(mdl, p) for p in params}, "rms_K": r.rms_K,
-                         "energy_kJ": r.total_kJ})
+                         "energy_kJ": r.total_kJ, "cost": float(np.sum(2 * (np.sqrt(1 + e ** 2) - 1)))})
             if progress:
                 progress(len(hist), max_evals, hist[-1])
-            return r.rms_K + pen
+            return e
 
-        opt = minimize(cost, x0, method="Nelder-Mead",
-                       options=dict(maxfev=max_evals, xatol=0.01, fatol=1e-4,
-                                    initial_simplex=x0 + np.vstack([np.zeros(len(x0)), 0.3 * np.eye(len(x0))])))
-        best = build(opt.x)
-        if "sensor_mm" in params:
-            best = replace(best, sensor_mm=round(best.sensor_mm, 2))
-        return best, pd.DataFrame(hist)
+        def solve(z0, heating, nfev):
+            nonlocal best
+            # dogbox: trf stalls when the sensor position runs along its lower bound
+            opt = least_squares(residuals, np.clip(z0, lo + 1e-6, hi - 1e-6), bounds=(lo, hi), method="dogbox",
+                                loss="soft_l1", args=(heating,), diff_step=0.02, x_scale="jac", xtol=1e-4,
+                                ftol=1e-6, max_nfev=nfev)
+            if best is None or opt.cost < best.cost:
+                best = opt
+
+        x0 = np.log([self.get_param(base, p) for p in params])
+        starts = [x0]
+        if "sensor_mm" in params:                         # the other end of the usual range
+            j = params.index("sensor_mm")
+            other = x0.copy()
+            other[j] = np.log(12.0 if np.exp(x0[j]) < 5 else 2.0)
+            starts.append(other)
+        # one fixed mask for all starts (a mask that moved with the parameters would make the cost jump)
+        lead = max(BrakeHeatEstimator(build(z)).lead_s() for z in starts)
+        heating = FreeCooling().heating(v, th, lead)
+        for z in starts:                                  # a few steps from each, then finish the better one
+            solve(z, heating, 5)
+        solve(best.x, heating, max(5, (max_evals - len(hist)) // (len(params) + 1)))
+        return build(best.x), pd.DataFrame(hist)
+
+    ROBUST_K = 0.5        # residuals beyond this count linearly (late packets, unnoticed light braking)

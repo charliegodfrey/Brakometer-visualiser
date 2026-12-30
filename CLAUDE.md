@@ -66,12 +66,17 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * Inverse: moving horizon (600 s windows, keep 400 s), y = y_free + G q, **NNLS** with first-difference
   smoothing (λ relative to ‖G‖²). `constrain=True` fixes q = 0 while stationary (v < 0.3 m/s, ±1 s
   margin) – a held brake at a standstill does no work.
-* `calibrate()` fits h_still, sensor_mm (Nelder–Mead on the fit RMS; needs `constrain`). Energy is very
-  sensitive to h and sensor position (±30 % h → −28/+63 % energy) but not to ring mass. With the
-  stationary-only constraint, **h_30 is not identifiable** (fitting it runs away to 300–500, energy ×3–6):
-  phantom heat while moving offsets fast cooling. With h_30 right, h_still + sensor calibration gives energy
-  within ~6 % on synthetic data (bias from λ = 0.1). The earlier slowing/descending constraint did allow h_30
-  to be fitted (energy within ~2 %). h_still input and calibration range 1/2–500 W/m²K. Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
+* `FreeCooling` (sensor trace only, no thermal model): fits the ride's own free-cooling rate −θ'/θ vs speed,
+  dropping falls that are too slow (brake dragging, possibly while pedalling – so pedal power can't tell);
+  heat is allowed only where the next 5 s rise or fall slower than 0.6 × that rate. `block_cooling` (default on)
+  forces q = 0 elsewhere → no heat leaking into the tails; the smoothing doesn't penalise the step to zero there.
+* `calibrate()` fits h_still, h_30, sensor_mm: soft-L1 `least_squares` (dogbox – trf stalls on the sensor bound),
+  heat only outside free cooling, λ ≤ 1e-3, two starting sensor positions. The mask is what makes **h_30
+  identifiable**; with the stationary-only constraint it ran away (300–500, energy ×3–6). Synthetic (known
+  parameters, sensor 1/5/12 mm): parameters within ~5 %, energy within ~0.5 %. Real rides (`test_data/`, git-ignored):
+  Run 1 0.5 mm / 57 / 144, Run 2 0.5–0.9 mm / 26 / 133 – h_still is the least certain (few stops).
+  Energy is very sensitive to h and sensor position (±30 % h → −28/+63 % energy) but not to ring mass.
+  h_still input and calibration range 1/2–500 W/m²K. Defaults (owner's choice): 160 mm stainless rotor, sensor 12 mm, τ_s 1 s,
   h_still 40, h_30 124 W/m²K, smoothing λ 0.1 (→ peak lag ≈ 17 s at 20 km/h, 27 s stationary). Constant
   ambient defaults to the ride's coolest disc reading.
 * `AmbientFromDisc(max_fall_C_per_min=0.5)`: ambient from the disc itself – 1 s grid, Savitzky–Golay slope
@@ -135,8 +140,7 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `BrakeEnergySection` – model widgets (`bh_*` session keys, changed only in callbacks: *Calibrate on
   selected region*, *Reset*). Calibration iterates whichever of h_still, h_30, sensor_mm have their *Fix* box
   (`bh_fix_*`, in DEFAULTS so they're saved in the parameters file) unticked; a result within 2 % of a
-  `CALIBRATABLE` bound gives a warning. h_30 input range 1–500 (= calibration bound). On the sample, all
-  free → h_30 500, sensor 1 mm, energy 60.7 → 93 kJ (the known h_30 runaway); "Place sensor for this lag"
+  `CALIBRATABLE` bound gives a warning. h_30 input range 1–500 (= calibration bound). "Place sensor for this lag"
   was removed, inversion on the whole ride via cached
   `_estimate_brake_heat`, region slice for plots/metrics/events.
 * `AeroSection` – sidebar inputs (`ae_*` keys; mass is the shared sidebar `mass_kg`), weather via cached

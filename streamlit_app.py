@@ -354,7 +354,7 @@ class BrakeEnergySection:
         "n_spokes": D.n_spokes, "spoke_length_mm": D.spoke_length_mm, "spoke_width_mm": D.spoke_width_mm,
         "thickness_mm": D.thickness_mm, "sensor_mm": D.sensor_mm, "sensor_tau_s": D.sensor_tau_s,
         "h_still": D.cooling.h_still, "h_30": D.cooling.h_30, "exponent": D.cooling.exponent,
-        "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "disc", "amb_const": 15.0,   # amb_const: per ride
+        "smoothing": InverseSettings().smoothing, "constrain": True, "block_cooling": True, "amb_mode": "disc", "amb_const": 15.0,   # amb_const: per ride
         "amb_rate": 0.5,                          # "From settled disc": max fall rate (°C/min) counted as settled
         "threshold_W": 30.0,
         # calibration: ticked = fixed (not iterated)
@@ -395,7 +395,8 @@ class BrakeEnergySection:
             sensor_mm=float(min(g("sensor_mm"), g("spoke_length_mm"))), sensor_tau_s=float(g("sensor_tau_s")))
 
     def inverse_settings(self) -> InverseSettings:
-        return InverseSettings(smoothing=float(self._get("smoothing")), constrain=bool(self._get("constrain")))
+        return InverseSettings(smoothing=float(self._get("smoothing")), constrain=bool(self._get("constrain")),
+                               block_cooling=bool(self._get("block_cooling")))
 
     def ambient_points(self) -> pd.DataFrame:
         """'From settled disc' ambient measurements over the whole ride (t_s, amb_C), disc offset applied."""
@@ -441,7 +442,7 @@ class BrakeEnergySection:
         finally:
             bar.empty()
         before = hist.iloc[0]
-        best = hist.loc[hist["rms_K"].idxmin()]
+        best = hist.loc[hist["cost"].idxmin()]
         parts, kept, limits = [], [], []
         for k, (label, unit, nd) in self.CALIB_PARAMS.items():
             val = float(BrakeHeatEstimator.get_param(model, k))
@@ -459,9 +460,9 @@ class BrakeEnergySection:
                 f"Fit {before['rms_K']:.3f} → {best['rms_K']:.3f} K; region energy {before['energy_kJ']:.1f} → "
                 f"{best['energy_kJ']:.1f} kJ.")
         if limits:
-            text += (f" ⚠ {', '.join(limits)} ended at the limit of its range: the data can't pin it down "
-                     "(h_30 often runs away because extra braking can hide faster cooling) – consider fixing it "
-                     "and calibrating again.")
+            text += (f" ⚠ {', '.join(limits)} ended at the limit of its range: the data can't pin it down. "
+                     "A distance at its minimum just means the sensor follows the track almost directly; for "
+                     "h_still or h_30, select a stretch with more cooling (or fix it) and calibrate again.")
         st.session_state[self.P + "calib_msg"] = ("warning" if limits else "success", text)
 
     def _reset(self):
@@ -514,6 +515,11 @@ class BrakeEnergySection:
             c[1].checkbox("No heat while stationary", key=P + "constrain",
                           help="Forces Q_brake = 0 when the speed is zero (below ~1 km/h). "
                                "Needed for calibration.")
+            c[1].checkbox("No heat while disc is cooling", key=P + "block_cooling",
+                          help="Forces Q_brake = 0 wherever the measured temperature falls as fast as this ride's "
+                               "free cooling at that speed, so no heat leaks out after a braking event. If the "
+                               "model line then leaves the measured one in the tails, calibrate. Untick to see "
+                               "what the inversion does without it. Calibration always uses it.")
             amb_opts = (["sensor"] if r.df["amb_raw"].notna().any() else []) + ["disc", "constant"]
             if self._get("amb_mode") not in amb_opts:
                 st.session_state[P + "amb_mode"] = "constant"
@@ -539,10 +545,10 @@ class BrakeEnergySection:
             c = st.columns([3, 2, 5])
             c[0].button("Calibrate on selected region", on_click=self._calibrate, type="primary", width="stretch",
                         help="Iterate the unfixed ones of h_still, h_30 and distance from track so the model "
-                             "reproduces the measured trace in the selected region. Pick a stretch that includes "
-                             "stops of a minute or more. Caution with h_30: heat is allowed whenever the bike "
-                             "moves, so faster cooling at speed can be offset by extra braking – if h_30 runs "
-                             "to large values (and the energy jumps), fix it.")
+                             "follows the measured cooling after each braking event without any heat. Pick a "
+                             "stretch with several braking events and the minute or so after each. h_30 comes "
+                             "from cooling at speed; h_still needs slow riding or stops with a warm disc, and is "
+                             "less certain without them.")
             c[1].button("Reset model", on_click=self._reset, width="stretch")
             msg = st.session_state.get(P + "calib_msg")
             if msg:
