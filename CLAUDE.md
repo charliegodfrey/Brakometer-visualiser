@@ -108,7 +108,17 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   bounds `FIT_PARAMS` = the app's input ranges) on VE − altitude; `front_share` is fitted as its reciprocal
   (linear in VE); drops `front_share` without braking data and `eta` without power. Returns `ChungFit` (params,
   se from the Jacobian – optimistic, residuals correlated –, corr, before/after, at_bound).
-* Synthetic loop test: true params → VE RMS 0.3 m; CdA ±10 % → ±30 m drift; no braking → +13 m drift.
+* `fit` defaults to `method="segments"`: error in the elevation *change* over 60 s stretches (quarter-length
+  steps, residuals ÷ √overlap; se from the scatter between stretches, realistic) instead of VE itself
+  (`"elevation"`, the bounds/se description above), whose slow drift CdA and Crr imitate equally well. `bounds`
+  {name: (lo, hi)}; `prior` {name: (expected, σ)} (segments only, weighed against the scatter of a stretch);
+  `skip_braking` drops stretches with disc heat; `tradeoff()` = best CdA per fixed Crr. 20 synthetic rides on
+  Run 1's speeds (truth 0.38 / 0.006, 15 W power noise, 7 s altimeter lag): CdA sd 0.114 → 0.035, Crr sd
+  0.0052 → 0.0016; uncorrected lag biases CdA +0.07.
+* `AltimeterLag`: the Edge's barometric altitude trails the road (~7 s on Run 1). `from_passes` (same spot in
+  opposite directions, no power/CdA involved; Run 1 7.4 s, mismatch 1.5 → 0.33 m), else `from_energy` (best 20 s
+  stretch fit; Run 1 6 s, Run 2 10 s). Run 1 with lag 7 s: CdA 0.35 ± 0.05, Crr 0.0076 ± 0.0025, fudge 0.72.
+* Synthetic loop test (elevation method): true params → VE RMS 0.3 m; CdA ±10 % → ±30 m drift; no braking → +13 m drift.
   Fit from CdA 0.25: CdA alone → 0.320 (true 0.32); CdA+Crr → 0.315 / 0.0053 (true 0.005; correlation
   −0.9999 on that narrow speed range). `sample_ride.fit`'s power isn't physically consistent – fits there are
   meaningless (VE RMS 20–40 m).
@@ -146,7 +156,10 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `AeroSection` – sidebar inputs (`ae_*` keys; mass is the shared sidebar `mass_kg`), weather via cached
   `_fetch_weather`, Chung on the selected region using the braking result returned by
   `BrakeEnergySection.render()`. Fit: `ae_fix_<param>` checkboxes, *Fit* / *Undo fit* buttons whose callbacks
-  write the `ae_*` inputs (`ae_fit_prev` for undo, `ae_fit_out` = summary shown under the buttons).
+  write the `ae_*` inputs. Ranges `ae_<param>_centre` / `_pm` (`range_defaults()`, parameters-file group
+  `aero_fit_ranges`), used as hard limits or expected value ± 1σ (`ae_range_mode`); `ae_fit_method`, `ae_seg_s`,
+  `ae_skip_brake`, `ae_alt_lag` (applied in `AeroSection.prepare` only, so also in the climb calibration)
+  (`ae_fit_prev` for undo, `ae_fit_out` = summary shown under the buttons).
   Power meter: sidebar `ae_power_scale` (0.5–2), section `power_calibration()` under the fit: thresholds
   `ae_cal_len_m/_grade_pct/_speed_kmh/_wind_ms`, `ae_cal_scope` (ride/region), climbs in a `data_editor` with
   *Use* ticks, mean ± SE, CdA ±10 % sensitivity, *Use … as multiplier* (callback reads `ae_pm_cal_factor`).

@@ -8,8 +8,9 @@ Solving for dh/dt and integrating gives the **virtual elevation** VE(t) – the 
 the power, speed and the chosen CdA and Crr. With the right CdA and Crr, VE follows the real elevation
 (and returns to the start height on a loop). Too low a CdA makes VE climb away over the ride; too high
 makes it sink. Either choose CdA and Crr and judge the result, or let `ChungAnalysis.fit` find the
-values (any of CdA, Crr, η, wheel inertia, wind factor, braking factor) that minimise the RMS of
-VE − measured elevation, with the rest held fixed (bounded non-linear least squares).
+values (any of CdA, Crr, η, wheel inertia, wind factor, braking factor) that best reproduce the measured
+elevation changes over stretches of about a minute, with the rest held fixed (bounded non-linear least
+squares). `AltimeterLag` finds how far a barometric altimeter trails the road.
 
 Braking: P_brake is the heat put into the front disc by the inverse heat model (brakeheat.py) divided
 by the front disc's share of all braking. Without it, every brake application looks like a sudden
@@ -325,16 +326,42 @@ class ChungAnalysis:
         """prepare(...) then evaluate with self.params; same arguments as prepare."""
         return self.evaluate(self.prepare(*args, **kwargs), self.params)
 
-    def fit(self, inp: ChungInputs, free, bounds: dict | None = None) -> ChungFit:
+    @staticmethod
+    def segments(inp: ChungInputs, length_s: int, skip_braking: bool = False) -> tuple[np.ndarray, int]:
+        """Start indices of stretches of length_s (each starting a quarter length after the last), and how
+        many of them overlap at any time. skip_braking leaves out stretches with braking heat in them."""
+        T = int(length_s)
+        step = max(1, T // 4)
+        st = np.arange(0, len(inp.grid) - T, step)
+        if skip_braking and inp.q_front is not None and len(st):
+            Q = np.concatenate([[0.0], np.cumsum(inp.q_front)])
+            pad = 3
+            a, b = np.maximum(st - pad, 0), np.minimum(st + T + pad, len(inp.grid))
+            st = st[Q[b] - Q[a] < 200.0]                                    # J into the front disc
+        return st, int(np.ceil(T / step))
+
+    def fit(self, inp: ChungInputs, free, bounds: dict | None = None, method: str = "segments",
+            segment_s: int = 60, skip_braking: bool = False, prior: dict | None = None) -> ChungFit:
         """Least-squares fit of the parameters named in `free` (keys of FIT_PARAMS); the others stay at
-        self.params. Minimises Σ(VE − measured elevation)² over the samples with an elevation, with VE
-        starting at the measured elevation (bounded trust-region reflective, scipy least_squares).
+        self.params. Bounded trust-region reflective (scipy least_squares).
+
+        method "segments" (default): minimises the error in the elevation *change* over stretches of
+        segment_s. Errors in power, wind or braking accumulate in VE, so fitting VE itself ("elevation")
+        mostly fits its slow drift, which CdA and Crr can mimic equally well; changes over a minute have
+        nearly independent errors, so the fast/slow contrast within the ride counts, and the standard
+        errors are realistic.
+        bounds: {name: (low, high)}, narrower than FIT_PARAMS. prior ("segments" only): {name: (expected, σ)},
+        a Gaussian expectation weighed against the data's own scatter.
         The braking factor is fitted as its reciprocal (braking gain), which enters VE linearly."""
         from scipy.optimize import least_squares
 
+        if method not in ("segments", "elevation"):
+            raise ValueError(f"Unknown fit method {method!r}.")
         p0 = self.params
+        seg = method == "segments"
+        skip_braking = skip_braking and seg
         free = [k for k in FIT_PARAMS if k in set(free)]
-        if inp.q_front is None or not inp.q_front.any():
+        if inp.q_front is None or not inp.q_front.any() or skip_braking:
             free = [k for k in free if k != "front_share"]          # nothing to scale
         if not inp.P.any():
             free = [k for k in free if k != "eta"]                  # no power meter
@@ -344,7 +371,11 @@ class ChungAnalysis:
             raise ValueError("Nothing to fit: untick at least one parameter (with data it can be fitted from).")
         if ok.sum() < len(free) + 10:
             raise ValueError("Not enough elevation samples in the region to fit.")
-        bounds = {**FIT_PARAMS, **(bounds or {})}
+        lim = dict(FIT_PARAMS)
+        for k, (a, b) in (bounds or {}).items():
+            lim[k] = (max(a, FIT_PARAMS[k][0]), min(b, FIT_PARAMS[k][1]))
+            if k in free and not lim[k][0] < lim[k][1]:
+                raise ValueError(f"The limits for {k} leave no room to fit it.")
 
         def to_x(k, val):
             return 1.0 / val if k == "front_share" else val
@@ -353,35 +384,82 @@ class ChungAnalysis:
             vals = {k: float(1.0 / max(xi, 1e-12) if k == "front_share" else xi) for k, xi in zip(free, x)}
             return replace(p0, **vals)
 
-        lo = np.array([to_x(k, bounds[k][1]) if k == "front_share" else bounds[k][0] for k in free])
-        hi = np.array([to_x(k, bounds[k][0]) if k == "front_share" else bounds[k][1] for k in free])
+        lo = np.array([to_x(k, lim[k][1]) if k == "front_share" else lim[k][0] for k in free])
+        hi = np.array([to_x(k, lim[k][0]) if k == "front_share" else lim[k][1] for k in free])
         x0 = np.clip([to_x(k, getattr(p0, k)) for k in free], lo, hi)
         scale = np.array([FIT_SCALE[k] for k in free])
 
-        def resid(x):
-            return self.evaluate(inp, params_at(x)).frame["err_m"].to_numpy()[ok]
+        overlap = 1
+        if seg:
+            T = int(segment_s)
+            st, overlap = self.segments(inp, T, skip_braking)
+            st = st[ok[st] & ok[st + T]]
+            if len(st) / overlap < len(free) + 3:
+                raise ValueError("Too few stretches to fit"
+                                 + (" without braking" if skip_braking else "")
+                                 + " – select a longer region, shorten the stretches or fix more parameters.")
 
-        sol = least_squares(resid, x0, bounds=(lo, hi), x_scale=scale, method="trf", diff_step=1e-6)
+        def resid(x):
+            e = self.evaluate(inp, params_at(x)).frame["err_m"]
+            if not seg:
+                return e.to_numpy()[ok]
+            e = e.rolling(5, center=True, min_periods=1).mean().to_numpy()   # altimeter steps
+            return (e[st + T] - e[st]) / np.sqrt(overlap)
+
+        def solve(fun, start):
+            return least_squares(fun, start, bounds=(lo, hi), x_scale=scale, method="trf", diff_step=1e-6)
+
+        n, k = int(ok.sum()), len(free)
+        dof = max((len(st) / overlap if seg else n) - k, 1)
+        sol = solve(resid, x0)
+        s2 = float(sol.fun @ sol.fun) / dof                    # scatter of one independent stretch (or sample)
+        prior = {a: b for a, b in (prior or {}).items() if a in free} if seg else {}
+        if prior:
+            sd = np.sqrt(max(s2, 1e-12))                       # from the fit without expectations
+
+            def penalised(x):
+                p = params_at(x)
+                return np.concatenate([resid(x), [sd * (getattr(p, a) - c) / w for a, (c, w) in prior.items()]])
+            sol = solve(penalised, sol.x)
         p_fit = params_at(sol.x)
         after = self.evaluate(inp, p_fit)
 
-        # standard errors from the Jacobian (white-noise assumption – optimistic, VE errors are correlated)
-        n, k = int(ok.sum()), len(free)
-        s2 = float(sol.fun @ sol.fun) / max(n - k, 1)
+        # standard errors from the Jacobian ("elevation": white-noise assumption, far too optimistic)
         try:
             cov = np.linalg.inv(sol.jac.T @ sol.jac) * s2
             se_x = np.sqrt(np.clip(np.diag(cov), 0, None))
-            sd = np.sqrt(np.outer(np.diag(cov), np.diag(cov)))
-            corr = pd.DataFrame(np.where(sd > 0, cov / np.where(sd > 0, sd, 1), np.nan), index=free, columns=free)
+            sd_xy = np.sqrt(np.outer(np.diag(cov), np.diag(cov)))
+            corr = pd.DataFrame(np.where(sd_xy > 0, cov / np.where(sd_xy > 0, sd_xy, 1), np.nan),
+                                index=free, columns=free)
         except np.linalg.LinAlgError:
             se_x, corr = np.full(k, np.inf), None
         se = {}
         for kname, xi, sxi in zip(free, sol.x, se_x):
             se[kname] = float(sxi / xi ** 2) if kname == "front_share" else float(sxi)   # d(1/g) = dg/g²
-        near = lambda a, b: abs(a - b) <= 1e-6 * max(abs(b), 1e-3)
-        at_bound = [kname for kname, xi, l, h in zip(free, sol.x, lo, hi) if near(xi, l) or near(xi, h)]
+        near = lambda x, b, s: abs(x - b) <= max(1e-6 * abs(b), 1e-3 * s)
+        at_bound = [kname for kname, xi, l, h, sc in zip(free, sol.x, lo, hi, scale)
+                    if near(xi, l, sc) or near(xi, h, sc)]
+        seg_rms = None
+        if seg:
+            r0, r1 = resid(x0 if not k else np.array([to_x(a, getattr(p0, a)) for a in free])), resid(sol.x)
+            seg_rms = tuple(float(np.sqrt(np.mean(r ** 2) * overlap)) for r in (r0, r1))
         return ChungFit(p_fit, tuple(free), se, corr, before, after, n, bool(sol.success), str(sol.message),
-                        at_bound)
+                        at_bound, method, seg_rms, len(st) / overlap if seg else None)
+
+    def tradeoff(self, inp: ChungInputs, free, crr_values, **fit_args) -> pd.DataFrame:
+        """CdA (and the other free parameters) refitted with Crr held at each of crr_values: the line along
+        which CdA and Crr trade off, and how much worse the fit gets along it. drag_W = aerodynamic + rolling
+        power in still air at the region's median moving speed – what the data really pins down."""
+        others = [k for k in free if k != "crr"]
+        v = float(np.median(inp.v[inp.v > 1.0])) if (inp.v > 1.0).any() else 0.0
+        rho = float(np.nanmean(inp.rho))
+        rows = []
+        for c in crr_values:
+            f = ChungAnalysis(replace(self.params, crr=float(c))).fit(inp, others, **fit_args)
+            p = f.params
+            rows.append({"crr": float(c), "cda": p.cda, "rms_m": f.seg_rms[1] if f.seg_rms else f.after.rms_m,
+                         "drag_W": 0.5 * rho * p.cda * v ** 3 + p.crr * p.mass_kg * G0 * v, "speed_kmh": v * 3.6})
+        return pd.DataFrame(rows)
 
 
 # fit bounds (natural units; the app's input ranges) and typical scales
@@ -420,6 +498,88 @@ class ChungFit:
     success: bool
     message: str
     at_bound: list
+    method: str = "elevation"
+    seg_rms: tuple | None = None      # RMS error of the elevation change per stretch, before → after ("segments")
+    n_seg: float | None = None        # number of independent stretches
+
+
+# ====================================================================== altimeter lag
+class AltimeterLag:
+    """How many seconds a barometric altimeter trails the road (the Edge smooths its reading). A few seconds
+    put hills in the wrong place, which upsets VE most at turnarounds and climbs – the slow riding that
+    tells Crr from CdA.
+
+    1. Out-and-back roads: the same spot passed in opposite directions must have the same elevation. No
+       power, CdA or wind involved.
+    2. Otherwise: the lag with which the energy balance over short stretches fits best (CdA, Crr and the
+       braking factor left free)."""
+    LAGS = np.arange(0.0, 20.5, 0.5)
+
+    @staticmethod
+    def shift(t_s, altitude_m, lag_s: float) -> np.ndarray:
+        """The elevation at each time, read lag_s later (held at the end)."""
+        t, a = np.asarray(t_s, float), np.asarray(altitude_m, float)
+        ok = np.isfinite(a)
+        if not lag_s or ok.sum() < 2:
+            return a
+        out = np.interp(t + lag_s, t[ok], a[ok])
+        out[~ok] = np.nan
+        return out
+
+    @classmethod
+    def _best(cls, score: np.ndarray, min_gain: float) -> float | None:
+        """Lag at the minimum (parabola through its neighbours); None if at the far end or hardly a dip."""
+        i = int(np.argmin(score))
+        if i == len(score) - 1 or score[i] > (1 - min_gain) * score[-1]:
+            return None
+        if i == 0:
+            return 0.0
+        a, b, c = score[i - 1: i + 2]
+        d = a - 2 * b + c
+        return float(cls.LAGS[i] + (0.5 * (a - c) / d if d > 0 else 0.0) * (cls.LAGS[1] - cls.LAGS[0]))
+
+    @classmethod
+    def from_passes(cls, inp: ChungInputs, lat, lon, radius_m: float = 10.0) -> float | None:
+        """Method 1; lat/lon on inp.grid."""
+        from scipy.spatial import cKDTree
+        lat, lon = np.asarray(lat, float), np.asarray(lon, float)
+        use = np.flatnonzero((inp.v > 3.0) & np.isfinite(inp.alt) & np.isfinite(lat) & np.isfinite(lon))
+        if len(use) < 100:
+            return None
+        x = EARTH_R * np.cos(np.radians(lat[use].mean())) * np.radians(lon[use] - lon[use[0]])
+        y = EARTH_R * np.radians(lat[use] - lat[use[0]])
+        pairs = cKDTree(np.column_stack([x, y])).query_pairs(radius_m, output_type="ndarray")
+        i, j = use[pairs[:, 0]], use[pairs[:, 1]]
+        opposite = (np.cos(np.radians(inp.hdg[i] - inp.hdg[j])) < -0.8) & (np.abs(i - j) > 30)
+        i, j = i[opposite], j[opposite]
+        if len(np.unique(i)) < 100:
+            return None
+        score = []
+        for L in cls.LAGS:
+            a = cls.shift(inp.grid, inp.alt, L)
+            score.append(np.sqrt(np.mean((a[i] - a[j]) ** 2)))
+        return cls._best(np.array(score), 0.3)
+
+    @classmethod
+    def from_energy(cls, inp: ChungInputs, params: AeroParams, segment_s: int = 20) -> float | None:
+        """Method 2."""
+        score = []
+        for L in cls.LAGS[::2]:
+            alt = cls.shift(inp.grid, inp.alt, L)
+            f = ChungAnalysis(params).fit(replace(inp, alt=alt), ("cda", "crr", "front_share"), segment_s=segment_s)
+            score.append(f.seg_rms[1])
+        fine = np.interp(cls.LAGS, cls.LAGS[::2], score)
+        lag = cls._best(fine, 0.1)
+        return None if lag is None else round(lag)
+
+    @classmethod
+    def estimate(cls, inp: ChungInputs, lat, lon, params: AeroParams) -> tuple[float, str] | None:
+        """(lag in s, how it was found) or None."""
+        lag = cls.from_passes(inp, lat, lon)
+        if lag is not None:
+            return round(lag, 1), "from passing the same places in both directions"
+        lag = cls.from_energy(inp, params)
+        return None if lag is None else (float(lag), "from the energy balance on hills")
 
 
 # ====================================================================== power-meter calibration on climbs

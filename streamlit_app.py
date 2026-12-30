@@ -20,7 +20,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from aero import (FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResult, ClimbCriteria,
+from aero import (FIT_PARAMS, AeroParams, AltimeterLag, ChungAnalysis, ChungInputs, ChungResult, ClimbCriteria,
                   PowerMeterCalibrator, Weather)
 from brakeheat import MATERIALS, AmbientFromDisc, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from laps import LapDetector, lap_table, rider_energy_kJ
@@ -880,6 +880,8 @@ class AeroSection:
                 "wind_factor": D.wind_factor, "front_share": D.front_share, "power_scale": D.power_scale,
                 "cal_len_m": 300.0, "cal_grade_pct": 9.5, "cal_speed_kmh": 30.0, "cal_wind_ms": 10.0,
                 "cal_scope": "ride",
+                "alt_lag": 0.0,                    # s, altimeter behind the road
+                "fit_method": "segments", "seg_s": 60, "skip_brake": False, "range_mode": "limits",
                 "source": "auto", "temp_from": "sensor",
                 "m_wind": 3.0, "m_dir": 270.0, "m_temp": 10.0, "m_rh": 75.0, "m_p": 1013.25}
     POWER_SCALE_RANGE = (0.5, 2.0)
@@ -958,16 +960,34 @@ class AeroSection:
             m[3].number_input("Humidity (%)", 0.0, 100.0, step=1.0, key=P + "m_rh")
             m[4].number_input("Sea-level pressure (hPa)", 900.0, 1100.0, step=0.5, key=P + "m_p")
 
-    def prepare(self, weather: Weather, t_range="region") -> ChungInputs:
-        """Chung inputs for the selected region (default), another range in minutes, or None = whole ride."""
+    def lag_controls(self):
+        P = self.P
+        c = st.columns([2, 2, 6])
+        c[0].number_input("Altimeter lag (s)", 0.0, 30.0, step=0.5, format="%.1f", key=P + "alt_lag",
+                          help="A barometric altimeter reports hills a few seconds late, which misplaces them in the "
+                               "virtual-elevation comparison and biases CdA and Crr. 0 with a terrain model.")
+        c[1].button("Estimate lag", on_click=self._estimate_lag, width="stretch",
+                    help="From places you passed in both directions, or else from the energy balance on hills. "
+                         "Uses the whole ride.")
+        msg = st.session_state.get(P + "lag_msg")
+        if msg:
+            getattr(c[2], msg[0])(msg[1])
+
+    def prepare(self, weather: Weather, t_range="region", alt_lag: float | None = None) -> ChungInputs:
+        """Chung inputs for the selected region (default), another range in minutes, or None = whole ride.
+        alt_lag: altimeter lag in s (None: the user's)."""
         s, r = self.app.settings, self.app.ride
         w = r.window("time", self.app.region.t_range if t_range == "region" else t_range,
                      s.disc_offset, s.amb_offset)
         amb = w["amb_C"].to_numpy() if self._get("temp_from") == "sensor" else None
+        t_all = (r.df["t_min"] * 60).to_numpy()                 # shifted on the whole ride: no loss at the region's end
+        alt = np.interp((w["t_min"] * 60).to_numpy(), t_all,
+                        AltimeterLag.shift(t_all, r.df["altitude"].to_numpy(),
+                                           float(self._get("alt_lag")) if alt_lag is None else alt_lag))
         b = self.brake
         return ChungAnalysis(self.params()).prepare(
             r.df["timestamp"].iloc[0], (w["t_min"] * 60).to_numpy(), w["speed"].to_numpy(), w["power"].to_numpy(),
-            w["altitude"].to_numpy(), w["lat"].to_numpy(), w["lon"].to_numpy(), weather,
+            alt, w["lat"].to_numpy(), w["lon"].to_numpy(), weather,
             None if b is None else b.frame["t_s"].to_numpy(), None if b is None else b.frame["q_W"].to_numpy(),
             amb)
 
@@ -1069,15 +1089,66 @@ class AeroSection:
     FIT_LABELS = {"cda": ("CdA", "%.4f"), "crr": ("Crr", "%.5f"), "eta": ("Drivetrain η", "%.4f"),
                   "inertia_kg": ("Wheel inertia", "%.3f"), "wind_factor": ("Wind factor", "%.3f"),
                   "front_share": ("Fudge factor", "%.4g")}
+    # centre and ± for the fit (hard limits, or expected value ± 1σ)
+    FIT_RANGE_DEFAULT = {"cda": (0.40, 0.18), "crr": (0.005, 0.003), "eta": (0.975, 0.015),
+                         "inertia_kg": (1.0, 1.0), "wind_factor": (0.5, 0.5), "front_share": (0.7, 0.3)}
+    FIT_RANGE_STEP = {"cda": (0.01, "%.3f"), "crr": (0.0005, "%.4f"), "eta": (0.005, "%.3f"),
+                      "inertia_kg": (0.1, "%.2f"), "wind_factor": (0.05, "%.2f"), "front_share": (0.05, "%.3g")}
     FIT_FIXED_DEFAULT = {"cda": False, "crr": False, "eta": True, "inertia_kg": True, "wind_factor": True,
                          "front_share": True}
+
+    @classmethod
+    def range_defaults(cls) -> dict[str, float]:
+        """{"cda_centre": 0.40, "cda_pm": 0.18, …} – session keys (without prefix) and parameters file."""
+        return {f"{k}_{n}": float(v) for k, cv in cls.FIT_RANGE_DEFAULT.items() for n, v in zip(("centre", "pm"), cv)}
+
+    def _fit_args(self) -> dict:
+        """Method, limits and expectations for ChungAnalysis.fit from the inputs."""
+        g = self._get
+        ranges = {k: (float(g(k + "_centre")), float(g(k + "_pm"))) for k in FIT_PARAMS}
+        out = dict(method=g("fit_method"), segment_s=int(g("seg_s")), skip_braking=bool(g("skip_brake")))
+        if g("fit_method") == "segments" and g("range_mode") == "expected":
+            out["prior"] = ranges
+        else:
+            out["bounds"] = {k: (c - pm, c + pm) for k, (c, pm) in ranges.items()}
+        return out
+
+    def _estimate_lag(self):
+        """Altimeter-lag button callback (uses the whole ride)."""
+        P, d = self.P, self.app.ride.df
+        try:
+            inp = self.prepare(self.weather(), None, alt_lag=0.0)
+            t = (d["t_min"] * 60).to_numpy()
+            ll = []
+            for c in ("lat", "lon"):
+                ok = d[c].notna().to_numpy()
+                ll.append(np.interp(inp.grid, t[ok], d[c].to_numpy()[ok]) if ok.sum() > 1
+                          else np.full(len(inp.grid), np.nan))
+            found = AltimeterLag.estimate(inp, *ll, self.params())
+        except Exception as e:
+            st.session_state[P + "lag_msg"] = ("error", f"Could not estimate the lag: {e}")
+            return
+        if found is None:
+            st.session_state[P + "lag_msg"] = ("warning", "No clear altimeter lag in this ride – value left as it is.")
+            return
+        st.session_state[P + "alt_lag"] = float(found[0])
+        st.session_state[P + "lag_msg"] = ("caption", f"{found[0]:.1f} s, {found[1]}.")
 
     def _fit(self):
         """Fit button callback: fit the unticked parameters and write them into the sidebar inputs."""
         P = self.P
         free = [k for k in FIT_PARAMS if not st.session_state[P + "fix_" + k]]
         try:
-            fit = ChungAnalysis(self.params()).fit(self.prepare(self.weather()), free)
+            args = self._fit_args()
+            an, inp = ChungAnalysis(self.params()), self.prepare(self.weather())
+            fit = an.fit(inp, free, **args)
+            line = None
+            if {"cda", "crr"} <= set(fit.free):
+                c, pm = float(self._get("crr_centre")), float(self._get("crr_pm"))
+                crrs = np.unique(np.clip(np.linspace(c - pm, c + pm, 5), *FIT_PARAMS["crr"]))
+                wide = {**args, "bounds": {k: v for k, v in args.get("bounds", {}).items() if k not in ("cda", "crr")},
+                        "prior": {k: v for k, v in args.get("prior", {}).items() if k not in ("cda", "crr")}}
+                line = an.tradeoff(inp, free, crrs, **wide).to_dict("records")
         except Exception as e:
             st.session_state[P + "fit_out"] = {"error": str(e)}
             return
@@ -1098,7 +1169,8 @@ class AeroSection:
                         strong.append(f"{self.FIT_LABELS[a][0]} / {self.FIT_LABELS[b][0]} "
                                       f"({fit.corr.loc[a, b]:+.3f})")
         st.session_state[P + "fit_out"] = {
-            "rows": rows, "rms": (fit.before.rms_m, fit.after.rms_m), "n": fit.n, "success": fit.success,
+            "rows": rows, "line": line, "method": fit.method, "seg_rms": fit.seg_rms, "n_seg": fit.n_seg,
+            "seg_s": args["segment_s"], "expected": "prior" in args, "rms": (fit.before.rms_m, fit.after.rms_m), "n": fit.n, "success": fit.success,
             "message": fit.message, "strong": strong, "region": self.app.region.t_range,
             "skipped": [self.FIT_LABELS[k][0] for k in free if k not in fit.free]}
 
@@ -1113,12 +1185,35 @@ class AeroSection:
         P = self.P
         for k, v in self.FIT_FIXED_DEFAULT.items():
             st.session_state.setdefault(P + "fix_" + k, v)
-        st.markdown("**Least-squares fit** – tick the values you know; *Fit* finds the rest by minimising the "
-                    "RMS of VE − measured elevation over the selected region and puts them in the sidebar.")
+        for k, v in self.range_defaults().items():
+            st.session_state.setdefault(P + k, v)
+        st.markdown("**Least-squares fit** – tick the values you know; *Fit* finds the rest from the selected "
+                    "region, within the range you give, and puts them in the sidebar.")
+        c = st.columns([3, 2, 2, 3])
+        c[0].radio("Fit to", ["segments", "elevation"], key=P + "fit_method",
+                   format_func={"segments": "Elevation change per stretch", "elevation": "Whole elevation trace"}.get,
+                   help="Per stretch (recommended): errors in power, wind and braking pile up in the virtual "
+                        "elevation over a ride, and CdA and Crr can both imitate that slow drift. Changes over "
+                        "short stretches don't have that problem. Whole trace: the earlier method.")
+        seg = self._get("fit_method") == "segments"
+        c[1].number_input("Stretch length (s)", 15, 600, step=15, key=P + "seg_s", disabled=not seg,
+                          help="Around 60 s works well. Try 30 and 90 too: a trustworthy result hardly changes.")
+        c[2].checkbox("Leave out braking", key=P + "skip_brake", disabled=not seg,
+                      help="Use only stretches without heat going into the disc. A check on CdA and Crr that "
+                           "doesn't depend on the fudge factor.")
+        c[3].radio("Use the ranges as", ["limits", "expected"], key=P + "range_mode", disabled=not seg,
+                   format_func={"limits": "Hard limits", "expected": "Expected value ± 1σ"}.get,
+                   help="Hard limits: the fit can't leave centre ± range. Expected value: the fit is pulled "
+                        "towards the centre, and leaves it only as far as the data justifies – best when CdA and "
+                        "Crr trade off, e.g. with Crr from a tyre test.")
         cols = st.columns(len(FIT_PARAMS))
         for c, k in zip(cols, FIT_PARAMS):
             label, fmt = self.FIT_LABELS[k]
-            c.checkbox(f"Fix {label}", key=P + "fix_" + k, help=f"Current value {fmt % self._get(k)}")
+            fixed = c.checkbox(f"Fix {label}", key=P + "fix_" + k, help=f"Current value {fmt % self._get(k)}")
+            step, f = self.FIT_RANGE_STEP[k]
+            lo, hi = FIT_PARAMS[k]
+            c.number_input("Centre", lo, hi, step=step, format=f, key=f"{P}{k}_centre", disabled=fixed)
+            c.number_input("±", step / 100, hi, step=step, format=f, key=f"{P}{k}_pm", disabled=fixed)
         b = st.columns([1, 1, 4])
         b[0].button("Fit", type="primary", on_click=self._fit, width="stretch")
         b[1].button("Undo fit", on_click=self._undo_fit, disabled=P + "fit_prev" not in st.session_state,
@@ -1135,19 +1230,38 @@ class AeroSection:
         msg = (f"VE error (RMS) {r0:.2f} m → **{r1:.2f} m** over {out['n']} s "
                f"(region {t0:.1f}–{t1:.1f} min{'' if here else ' – not the current selection'}).")
         (st.success if out["success"] else st.warning)(msg if out["success"] else f"{msg} {out['message']}")
+        seg = out["method"] == "segments"
+        if seg:
+            st.caption(f"Error in elevation change per {out['seg_s']} s stretch: {out['seg_rms'][0]:.2f} → "
+                       f"{out['seg_rms'][1]:.2f} m ({out['n_seg']:.0f} independent stretches). This is what was "
+                       "minimised; the VE error above includes slow drift and can go up.")
         st.dataframe(pd.DataFrame(out["rows"]), hide_index=True,
                      column_config={c: st.column_config.NumberColumn(format="%.5g")
                                     for c in ("Before", "Fitted", "± (1σ)")})
-        st.caption("± is from the fit's Jacobian assuming independent errors each second; VE errors are "
-                   "strongly correlated in time, so the real uncertainty is larger. Compare fits on different "
-                   "laps or rides to judge it.")
+        if seg:
+            st.caption("± is the statistical uncertainty from the scatter between stretches"
+                       + (", combined with your expected ranges" if out["expected"] else "")
+                       + ". Errors in the wind, the power meter or the altimeter lag come on top.")
+        else:
+            st.caption("± is from the fit's Jacobian assuming independent errors each second; VE errors are "
+                       "strongly correlated in time, so the real uncertainty is much larger.")
+        if out["line"]:
+            v = out["line"][0]["speed_kmh"]
+            st.markdown("**CdA–Crr trade-off** – the best CdA for a given Crr")
+            st.dataframe(pd.DataFrame(out["line"])[["crr", "cda", "drag_W", "rms_m"]], hide_index=True, column_config={
+                "crr": st.column_config.NumberColumn("If Crr is", format="%.4f"),
+                "cda": st.column_config.NumberColumn("CdA is", format="%.3f"),
+                "drag_W": st.column_config.NumberColumn(f"Drag + rolling at {v:.0f} km/h (W)", format="%.0f"),
+                "rms_m": st.column_config.NumberColumn("Fit error (m)", format="%.3f")})
+            st.caption("The total resistance is well determined; how it splits is not if the fit error hardly "
+                       "changes down the table. Then a known Crr gives the more useful CdA.")
         if any(r["Note"] for r in out["rows"]):
             st.warning("A fitted value stopped at its limit – the data can't pin it down, or something else "
                        "(e.g. braking, wind, altitude) is off. Consider fixing it.")
         if out["strong"]:
             st.info("Strongly correlated (they trade off against each other, so individually poorly determined): "
-                    + "; ".join(out["strong"]) + ". A region with a wider range of speeds helps separate CdA "
-                    "from Crr.")
+                    + "; ".join(out["strong"]) + ". Riding some laps slowly (15–20 km/h) and some fast, without "
+                    "braking, separates CdA from Crr.")
         if out["skipped"]:
             st.caption("Not fitted (no data to fit it from): " + ", ".join(out["skipped"]) + ".")
 
@@ -1209,6 +1323,7 @@ class AeroSection:
         except Exception as e:
             st.error(f"Virtual-elevation analysis failed: {e}")
             return
+        self.lag_controls()
         self.fit_controls()
         self.power_calibration(weather)
         f = res.frame
@@ -1410,6 +1525,7 @@ class ParameterFile:
             "disc_model": {k: (bh.P + k, v) for k, v in bh.DEFAULTS.items()},
             "aero": {k: (ae.P + k, v) for k, v in ae.DEFAULTS.items()},
             "aero_fit_fixed": {k: (ae.P + "fix_" + k, v) for k, v in ae.FIT_FIXED_DEFAULT.items()},
+            "aero_fit_ranges": {k: (ae.P + k, v) for k, v in ae.range_defaults().items()},
             "laps": {k.removeprefix("lap_"): (k, v) for k, v in bh.LAP_DEFAULTS.items() if k != "lap_source"},
         }
 

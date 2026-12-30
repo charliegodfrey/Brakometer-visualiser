@@ -125,10 +125,19 @@ until the **virtual elevation** follows the measured elevation (on a lap, until 
 Rising away means CdA/Crr are too low; sinking means too high.
 
 Or let it fit them: in the section, tick **Fix** for every value you know (by default η, wheel inertia, wind
-factor and fudge factor are fixed), select a region and press **Fit**. The unticked values are found by bounded
-least squares (minimum RMS of VE − measured elevation) and written into the sidebar; *Undo fit* restores the
-previous values. The table gives ±1σ (optimistic – VE errors are correlated in time), and warns when a value
-stops at its limit or two values trade off (CdA and Crr do on rides with little speed variation).
+factor and fudge factor are fixed), select a region and press **Fit**. The unticked values are written into the
+sidebar; *Undo fit* restores the previous ones. The table gives ±1σ and warns when a value stops at its limit.
+
+CdA and Crr trade off against each other, so:
+
+* **Estimate lag** first: barometric altimeters report hills several seconds late, which biases both.
+* **Centre and ±** under each value (e.g. CdA 0.40 ± 0.18) limit the fit. Use them as *hard limits*, or as an
+  *expected value ± 1σ* that the fit leaves only as far as the data justifies (e.g. Crr from a tyre test).
+* **Elevation change per stretch** (default) fits changes over about a minute instead of the whole elevation
+  trace, whose slow drift either value can imitate. A trustworthy result hardly changes between 30 and 90 s.
+* **Leave out braking** checks CdA and Crr without relying on the fudge factor.
+* The **trade-off table** shows the best CdA for each Crr. If the fit error hardly changes, fix Crr.
+* On the road, ride some laps slowly (15–20 km/h) and some fast, without braking.
 
 **Power-meter calibration.** Sidebar *Power meter ×* multiplies the meter's readings (true power = × reading)
 in the Chung analysis and the braking score; type it in, or let the app work it out from steep climbs. Under
