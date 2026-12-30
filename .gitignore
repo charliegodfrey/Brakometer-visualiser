@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Real ride data (contains home location) - never commit
+/test_data/
