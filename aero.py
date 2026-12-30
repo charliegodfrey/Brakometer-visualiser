@@ -173,6 +173,7 @@ class AeroParams:
     inertia_kg: float = 1.0           # wheels' rotational inertia as extra mass, I/r²
     wind_factor: float = 0.6          # wind at rider height / wind at 10 m
     front_share: float = 0.7          # "fudge factor" in the app: P_brake = Q_brake ÷ this (≈ front disc's share)
+    power_scale: float = 1.0          # power-meter calibration: true crank power = this × meter reading
 
     @property
     def m_eff(self) -> float:
@@ -210,7 +211,7 @@ class ChungResult:
         dt = 1.0
         v = f["speed_ms"].to_numpy()
         rows = {
-            "Rider (η·P)": p.eta * f["power_W"].sum() * dt,
+            "Rider (η·k·P)": p.eta * p.power_scale * f["power_W"].sum() * dt,
             "Aerodynamic drag": -f["P_aero"].sum() * dt,
             "Rolling resistance": -f["P_roll"].sum() * dt,
             "Braking (all brakes)": -f["P_brake"].sum() * dt,
@@ -303,7 +304,7 @@ class ChungAnalysis:
         P_aero = 0.5 * inp.rho * p.cda * va * np.abs(va) * vm
         P_roll = p.crr * p.mass_kg * G0 * vm
         dKE = np.zeros(len(v)); dKE[:-1] = 0.5 * p.m_eff * (v[1:] ** 2 - v[:-1] ** 2)
-        net = p.eta * inp.P - P_aero - P_roll                    # W, per 1 s step
+        net = p.eta * p.power_scale * inp.P - P_aero - P_roll                    # W, per 1 s step
         mg = p.mass_kg * G0
         h0 = alt[np.flatnonzero(np.isfinite(alt))[0]] if np.isfinite(alt).any() else 0.0
         dh = (net - P_brake - dKE) / mg
@@ -419,3 +420,159 @@ class ChungFit:
     success: bool
     message: str
     at_bound: list
+
+
+# ====================================================================== power-meter calibration on climbs
+@dataclass(frozen=True)
+class ClimbCriteria:
+    """What counts as a climb fit for calibrating the power meter. On a steep, slow climb most of the work
+    goes into height, which the altimeter measures directly, so the factor hardly depends on CdA/Crr."""
+    min_length_m: float = 200.0
+    min_grade: float = 0.03           # average gradient (0.03 = 3 %)
+    max_speed_kmh: float = 30.0       # average speed
+    max_wind_ms: float = 10.0         # mean 10 m wind speed (weather data, before the wind factor)
+    min_speed_ms: float = 1.0         # slower than this anywhere = a stop on the climb → rejected
+    min_power_W: float = 20.0         # mean meter power; below this there's no usable power data
+    hysteresis_m: float = 2.0         # an ascent ends at a top that's followed by a drop of more than this
+    trim_m: float = 25.0              # flat run-in / plateau trimmed where the gradient over ±this is too low
+    smooth_s: int = 15                # altitude smoothing for finding the climbs
+
+
+@dataclass
+class PowerCalibration:
+    """climbs: one row per candidate climb – start_s, end_s, length_m, grade_pct, speed_kmh, wind_ms,
+    meter_W (mean raw power-meter reading), model_W (crank power the model needs), factor = model ÷ meter,
+    gravity_pct (share of the needed work that went into height), ok, reason."""
+    climbs: pd.DataFrame
+    criteria: ClimbCriteria
+
+    @property
+    def used(self) -> pd.DataFrame:
+        return self.climbs[self.climbs["ok"]] if len(self.climbs) else self.climbs
+
+    @property
+    def n(self) -> int:
+        return len(self.used)
+
+    @property
+    def factor(self) -> float:
+        """Mean factor over the usable climbs (NaN without any)."""
+        return float(self.used["factor"].mean()) if self.n else np.nan
+
+    @property
+    def se(self) -> float:
+        """Standard error of the mean factor, std(ddof=1)/√n (NaN with fewer than 2 climbs)."""
+        return float(self.used["factor"].std(ddof=1) / np.sqrt(self.n)) if self.n > 1 else np.nan
+
+
+class PowerMeterCalibrator:
+    """Compares the power meter with the power the Chung model needs on steep climbs.
+
+    Over a climb from sample i to j (1 s grid) the crank power the model needs is
+        P_model = [Σ(P_aero + P_roll + P_brake) + ½·m_eff·(v_j² − v_i²) + m·g·(h_j − h_i)] / (η·(j − i)),
+    with the measured elevation for h and the user's CdA, Crr etc. The factor is P_model ÷ mean raw meter
+    power (independent of AeroParams.power_scale); multiply the meter's readings by it. Climbs: ascents of
+    the smoothed elevation (valley → top, ended by a drop > hysteresis), flat ends trimmed off (local
+    gradient over ±trim_m below min_grade), cut to its longest stretch averaging min_grade if it still
+    falls short, then checked against the length, speed, wind and power limits."""
+
+    def __init__(self, criteria: ClimbCriteria | None = None):
+        self.criteria = criteria or ClimbCriteria()
+
+    def ascents(self, h: np.ndarray) -> list[tuple[int, int]]:
+        """(valley, top) index pairs of the ascents in h (NaN-free stretches only)."""
+        hyst, out = self.criteria.hysteresis_m, []
+        ok = np.isfinite(h)
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], ok.astype(int), [0]])))
+        for a, b in zip(edges[::2], edges[1::2]):
+            lo = hi = a
+            rising = None
+            for k in range(a + 1, b):
+                if rising is not True:                       # looking for the valley
+                    if h[k] < h[lo]:
+                        lo = k
+                    elif h[k] - h[lo] > hyst:
+                        rising, hi = True, k
+                else:                                        # climbing: looking for the top
+                    if h[k] > h[hi]:
+                        hi = k
+                    elif h[hi] - h[k] > hyst:
+                        out.append((lo, hi))
+                        rising, lo = False, k
+            if rising:
+                out.append((lo, hi))
+        return out
+
+    @staticmethod
+    def steepest_long_part(dist: np.ndarray, h: np.ndarray, grade: float) -> tuple[int, int] | None:
+        """Longest (by distance) i < j with (h_j − h_i) ≥ grade·(d_j − d_i): the longest stretch with an
+        average gradient of at least `grade` (maximum-width ramp on f = h − grade·d, O(n))."""
+        f = h - grade * dist
+        stack = []
+        for i in range(len(f)):
+            if not stack or f[i] < f[stack[-1]]:
+                stack.append(i)
+        best = None
+        for j in range(len(f) - 1, -1, -1):
+            while stack and f[j] >= f[stack[-1]]:
+                i = stack.pop()
+                if j > i and (best is None or dist[j] - dist[i] > dist[best[1]] - dist[best[0]]):
+                    best = (i, j)
+        return best
+
+    def run(self, inp: ChungInputs, params: AeroParams) -> PowerCalibration:
+        c = self.criteria
+        f = ChungAnalysis.evaluate(inp, params).frame
+        v, P, alt = inp.v, inp.P, inp.alt
+        hs = pd.Series(alt).rolling(c.smooth_s, center=True, min_periods=max(1, c.smooth_s // 2)).mean().to_numpy().copy()
+        hs[~np.isfinite(alt)] = np.nan
+        vm = np.empty_like(v); vm[:-1] = 0.5 * (v[:-1] + v[1:]); vm[-1] = v[-1]
+        dist = np.concatenate([[0.0], np.cumsum(vm[:-1])])
+        P_res = (f["P_aero"] + f["P_roll"] + f["P_brake"]).to_numpy()
+        mg = params.mass_kg * G0
+
+        def h_at(k):                                          # measured elevation, averaged over ±3 s
+            return float(np.nanmean(alt[max(0, k - 3): k + 4]))
+
+        # local gradient over ±trim_m of distance (for trimming flat ends off an ascent)
+        ok = np.isfinite(hs)
+        du, iu = np.unique(dist[ok], return_index=True)
+        hu = hs[ok][iu]
+        g_loc = np.full(len(hs), np.nan)
+        if len(du) > 1:
+            g_loc[ok] = ((np.interp(dist[ok] + c.trim_m, du, hu) - np.interp(dist[ok] - c.trim_m, du, hu))
+                         / (2 * c.trim_m))
+        rows = []
+        for a, b in self.ascents(hs):
+            steep = np.flatnonzero(g_loc[a:b + 1] >= c.min_grade)
+            if len(steep) < 2:
+                continue
+            a, b = a + steep[0], a + steep[-1]
+            part = self.steepest_long_part(dist[a:b + 1], hs[a:b + 1], c.min_grade)
+            if part is None:
+                continue
+            i, j = a + part[0], a + part[1]
+            length = dist[j] - dist[i]
+            if length < c.min_length_m:
+                continue
+            T = j - i
+            rise = h_at(j) - h_at(i)
+            e_grav = mg * rise
+            e_need = P_res[i:j].sum() + 0.5 * params.m_eff * (v[j] ** 2 - v[i] ** 2) + e_grav
+            meter = float(P[i:j].mean())
+            model = e_need / (params.eta * T)
+            speed = length / T * 3.6
+            wind = float(np.nanmean(inp.wind_ms[i:j + 1]))
+            reason = ("too fast" if speed > c.max_speed_kmh else
+                      "too windy" if wind > c.max_wind_ms else
+                      "has a stop" if v[i:j + 1].min() < c.min_speed_ms else
+                      "no power" if meter < c.min_power_W else "")
+            rows.append({"start_s": float(inp.grid[i]), "end_s": float(inp.grid[j]), "length_m": length,
+                         "rise_m": rise, "grade_pct": 100 * rise / length, "speed_kmh": speed, "wind_ms": wind,
+                         "meter_W": meter, "model_W": model,
+                         "factor": model / meter if meter > 0 else np.nan,
+                         "gravity_pct": 100 * e_grav / e_need if e_need > 0 else np.nan,
+                         "ok": reason == "", "reason": reason})
+        cols = ["start_s", "end_s", "length_m", "rise_m", "grade_pct", "speed_kmh", "wind_ms", "meter_W",
+                "model_W", "factor", "gravity_pct", "ok", "reason"]
+        return PowerCalibration(pd.DataFrame(rows, columns=cols), c)

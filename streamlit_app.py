@@ -11,7 +11,7 @@ Zoom by selecting:
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +20,8 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from aero import FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResult, Weather
+from aero import (FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResult, ClimbCriteria,
+                  PowerMeterCalibrator, Weather)
 from brakeheat import MATERIALS, AmbientFromDisc, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from laps import LapDetector, lap_table, rider_energy_kJ
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
@@ -625,11 +626,16 @@ class BrakeEnergySection:
         """The Chung section's fudge factor: the front disc's share of all braking."""
         return float(st.session_state.get(AeroSection.P + "front_share", AeroSection.D.front_share))
 
+    @staticmethod
+    def power_scale() -> float:
+        """The power-meter multiplier (sidebar, Chung section)."""
+        return float(st.session_state.get(AeroSection.P + "power_scale", AeroSection.D.power_scale))
+
     def score_metrics(self, res: BrakeHeatResult, t0: float, t1: float):
         r, share = self.app.ride, self.front_share()
         disc = res.energy_between(t0 * 60, t1 * 60)
         brakes = disc / max(share, 1e-6)
-        rider = rider_energy_kJ(r.df, t0, t1)
+        rider = rider_energy_kJ(r.df, t0, t1) * self.power_scale()
         ok = bool(np.isfinite(rider) and rider > 0)
         m = st.columns(3)
         m[0].metric("Braking score (region)", f"{brakes / rider:.1%}" if ok else "–",
@@ -638,7 +644,9 @@ class BrakeEnergySection:
                          "region. All brakes = front disc ÷ the fudge factor (section 6, default 0.7).")
         m[1].metric("Energy into the brakes", f"{brakes:.1f} kJ",
                     f"front disc {disc:.1f} kJ ÷ {share:g}", delta_color="off")
-        m[2].metric("Energy from the rider", f"{rider:.1f} kJ" if ok else "–", "at the cranks", delta_color="off")
+        k = self.power_scale()
+        m[2].metric("Energy from the rider", f"{rider:.1f} kJ" if ok else "–",
+                    "at the cranks" + (f" · meter × {k:.4f}" if k != 1 else ""), delta_color="off")
 
     def _lap_controls(self) -> pd.DataFrame | None:
         """Lap source widgets → laps (start_min, end_min), or None after explaining why there are none."""
@@ -701,7 +709,8 @@ class BrakeEnergySection:
             st.info("No laps found. Try a larger radius, a smaller *Leave by* distance or a shorter lap, "
                     "or check the start/finish point.")
             return
-        tab = lap_table(self.app.ride.df, laps, res, self.front_share())
+        d = self.app.ride.df
+        tab = lap_table(d.assign(power=d["power"] * self.power_scale()), laps, res, self.front_share())
         tab.insert(1, "show", True)
         tab.insert(3, "lap_time", [f"{int(t // 60)}:{t % 60:04.1f}" for t in tab["time_s"]])
         ss = st.session_state
@@ -861,9 +870,12 @@ class AeroSection:
     P = "ae_"
     D = AeroParams()
     DEFAULTS = {"cda": D.cda, "crr": D.crr, "eta": D.eta, "inertia_kg": D.inertia_kg,
-                "wind_factor": D.wind_factor, "front_share": D.front_share,
+                "wind_factor": D.wind_factor, "front_share": D.front_share, "power_scale": D.power_scale,
+                "cal_len_m": 200.0, "cal_grade_pct": 3.0, "cal_speed_kmh": 30.0, "cal_wind_ms": 10.0,
+                "cal_scope": "ride",
                 "source": "auto", "temp_from": "sensor",
                 "m_wind": 3.0, "m_dir": 270.0, "m_temp": 10.0, "m_rh": 75.0, "m_p": 1013.25}
+    POWER_SCALE_RANGE = (0.5, 2.0)
     SOURCES = {"auto": "Open-Meteo (auto)", "forecast": "Open-Meteo historical forecast",
                "era5": "Open-Meteo ERA5 reanalysis", "manual": "Manual (constant)"}
 
@@ -898,13 +910,18 @@ class AeroSection:
         c2.number_input("Fudge factor", 1e-6, 1e6, step=0.05, format="%.6g", key=P + "front_share",
                         help="Braking power in the energy balance = Q_brake ÷ this. Start from the front disc's "
                              "share of all braking (≈ 0.7); larger values shrink the braking correction.")
+        sb.number_input("Power meter ×", *cls.POWER_SCALE_RANGE, step=0.005, format="%.4f", key=P + "power_scale",
+                        help="Calibration multiplier for the power meter: true power = this × reading. Used in "
+                             "the Chung analysis and the braking score. Set it by hand, or from the climbs "
+                             "(section 6 · Power-meter calibration).")
 
     # ------------------------------------------------------------------ data
     def params(self) -> AeroParams:
         g = self._get
         return AeroParams(mass_kg=self.app.settings.mass_kg, cda=float(g("cda")), crr=float(g("crr")),
                           eta=float(g("eta")), inertia_kg=float(g("inertia_kg")),
-                          wind_factor=float(g("wind_factor")), front_share=float(g("front_share")))
+                          wind_factor=float(g("wind_factor")), front_share=float(g("front_share")),
+                          power_scale=float(g("power_scale")))
 
     def weather(self) -> Weather:
         g, d = self._get, self.app.ride.df
@@ -934,9 +951,11 @@ class AeroSection:
             m[3].number_input("Humidity (%)", 0.0, 100.0, step=1.0, key=P + "m_rh")
             m[4].number_input("Sea-level pressure (hPa)", 900.0, 1100.0, step=0.5, key=P + "m_p")
 
-    def prepare(self, weather: Weather) -> ChungInputs:
+    def prepare(self, weather: Weather, t_range="region") -> ChungInputs:
+        """Chung inputs for the selected region (default), another range in minutes, or None = whole ride."""
         s, r = self.app.settings, self.app.ride
-        w = r.window("time", self.app.region.t_range, s.disc_offset, s.amb_offset)
+        w = r.window("time", self.app.region.t_range if t_range == "region" else t_range,
+                     s.disc_offset, s.amb_offset)
         amb = w["amb_C"].to_numpy() if self._get("temp_from") == "sensor" else None
         b = self.brake
         return ChungAnalysis(self.params()).prepare(
@@ -947,6 +966,97 @@ class AeroSection:
 
     def analyse(self, weather: Weather) -> ChungResult:
         return ChungAnalysis.evaluate(self.prepare(weather), self.params())
+
+    # ------------------------------------------------------------------ power-meter calibration on climbs
+    CAL_COLS = {"factor": ("Factor", "%.4f"), "start_min": ("Start (min)", "%.1f"), "start_km": ("Start (km)", "%.2f"),
+                "length_m": ("Length (m)", "%.0f"), "grade_pct": ("Gradient (%)", "%.1f"),
+                "speed_kmh": ("Speed (km/h)", "%.1f"), "wind_ms": ("Wind 10 m (m/s)", "%.1f"),
+                "meter_W": ("Meter (W)", "%.0f"), "model_W": ("Model (W)", "%.0f"),
+                "gravity_pct": ("Gravity (%)", "%.0f")}
+
+    def _criteria(self) -> ClimbCriteria:
+        g = self._get
+        return ClimbCriteria(min_length_m=float(g("cal_len_m")), min_grade=float(g("cal_grade_pct")) / 100,
+                             max_speed_kmh=float(g("cal_speed_kmh")), max_wind_ms=float(g("cal_wind_ms")))
+
+    def _apply_power_scale(self):
+        k = st.session_state.get(self.P + "pm_cal_factor")
+        if k is not None and np.isfinite(k):
+            st.session_state[self.P + "power_scale"] = float(np.clip(k, *self.POWER_SCALE_RANGE))
+
+    def power_calibration(self, weather: Weather):
+        P, app, r = self.P, self.app, self.app.ride
+        st.markdown("**Power-meter calibration on climbs** – on each steep climb the power the model needs "
+                    "(gravity, drag, rolling, braking, speed change ÷ η, with the CdA and Crr above) is compared "
+                    "with the meter's average; the factor is model ÷ meter. On steep, slow climbs most of the "
+                    "work goes into height, so CdA and Crr matter little.")
+        if not r.has_power:
+            st.info("This ride has no power data.")
+            return
+        c = st.columns(5)
+        c[0].number_input("Longer than (m)", 20.0, 20000.0, step=50.0, key=P + "cal_len_m")
+        c[1].number_input("Gradient above (%)", 0.5, 30.0, step=0.5, key=P + "cal_grade_pct")
+        c[2].number_input("Average speed below (km/h)", 3.0, 80.0, step=1.0, key=P + "cal_speed_kmh")
+        c[3].number_input("Wind at 10 m below (m/s)", 0.0, 40.0, step=0.5, key=P + "cal_wind_ms",
+                          help="Mean wind speed from the weather data over the climb, before the wind factor.")
+        c[4].radio("Search", ["ride", "region"], key=P + "cal_scope",
+                   format_func={"ride": "Whole ride", "region": "Selected region"}.get)
+        t_range = None if self._get("cal_scope") == "ride" else app.region.t_range
+        try:
+            inp = self.prepare(weather, t_range)
+            if not np.isfinite(inp.alt).any():
+                st.info("This ride has no elevation, so climbs can't be found.")
+                return
+            cal = PowerMeterCalibrator(self._criteria()).run(inp, self.params())
+        except Exception as e:
+            st.error(f"Power-meter calibration failed: {e}")
+            return
+        tab = cal.climbs.copy()
+        if not len(tab):
+            st.session_state[P + "pm_cal_factor"] = None
+            st.info("No climbs meet the length and gradient limits"
+                    f"{' in the selected region' if t_range else ''}. Try a shorter length or lower gradient.")
+            return
+        d = r.df.dropna(subset=["dist_km"])
+        tab.insert(0, "start_min", tab["start_s"] / 60)
+        tab.insert(1, "start_km", np.interp(tab["start_s"] / 60, d["t_min"], d["dist_km"]) if len(d) else np.nan)
+        tab.insert(0, "use", tab["ok"])
+        sig = abs(hash((r.name, tuple(tab["start_s"]), tuple(tab["end_s"]), tuple(tab["ok"]))))
+        ed = st.data_editor(
+            tab[["use", "factor", "reason"] + list(self.CAL_COLS)[1:]], hide_index=True, key=f"pm_cal_{sig}",
+            disabled=list(self.CAL_COLS) + ["reason"],
+            column_config={"use": st.column_config.CheckboxColumn("Use", help="Include in the average."),
+                           "reason": st.column_config.TextColumn("Not suitable", help="Why the climb was "
+                                                                 "left out (you can still tick it)."),
+                           **{k: st.column_config.NumberColumn(lab, format=f) for k, (lab, f) in self.CAL_COLS.items()}})
+        f = tab.loc[ed["use"].to_numpy(), "factor"].dropna()
+        n = len(f)
+        k = float(f.mean()) if n else np.nan
+        se = float(f.std(ddof=1) / np.sqrt(n)) if n > 1 else np.nan
+        st.session_state[P + "pm_cal_factor"] = k if n else None
+        # sensitivity of the result to the assumed CdA (±10 %)
+        sens = np.nan
+        if n:
+            p = self.params()
+            ks = [PowerMeterCalibrator(self._criteria()).run(inp, replace(p, cda=p.cda * s)).climbs
+                  .loc[lambda t: t["start_s"].isin(tab.loc[ed["use"].to_numpy(), "start_s"]), "factor"].mean()
+                  for s in (0.9, 1.1)]
+            sens = (ks[1] - ks[0]) / 2
+        m = st.columns(3)
+        m[0].metric("Factor", f"{k:.4f}" if n else "–",
+                    (f"± {se:.4f} (SE, {n} climbs)" if n > 1 else "1 climb – no standard error" if n else
+                     "no climbs selected"), delta_color="off",
+                    help="Mean of the ticked climbs' factors; ± is the standard error of the mean, "
+                         "std / √n. True power = factor × meter reading.")
+        m[1].metric("In use", f"{float(self._get('power_scale')):.4f}", "sidebar: Power meter ×",
+                    delta_color="off", help="The multiplier currently applied to the meter's readings.")
+        m[2].metric("CdA ±10 %", f"±{abs(sens):.4f}" if np.isfinite(sens) else "–", "change in factor",
+                    delta_color="off", help="How much the factor depends on the CdA you've assumed.")
+        b = st.columns([2, 3])
+        b[0].button(f"Use {k:.4f} as multiplier" if n else "Use as multiplier",
+                    on_click=self._apply_power_scale, disabled=not n, type="primary", width="stretch")
+        b[1].caption("The factor compares the raw meter readings, so it doesn't change when you apply it. "
+                       "Fit CdA/Crr after applying it, then calibrate again if CdA changed a lot.")
 
     # ------------------------------------------------------------------ least-squares fit
     FIT_LABELS = {"cda": ("CdA", "%.4f"), "crr": ("Crr", "%.5f"), "eta": ("Drivetrain η", "%.4f"),
@@ -1093,6 +1203,7 @@ class AeroSection:
             st.error(f"Virtual-elevation analysis failed: {e}")
             return
         self.fit_controls()
+        self.power_calibration(weather)
         f = res.frame
         m = st.columns(5)
         m[0].metric("VE error (RMS)", f"{res.rms_m:.2f} m", f"braking ignored {res.rms_nobrake_m:.2f} m",

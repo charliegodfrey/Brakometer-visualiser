@@ -106,6 +106,14 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   Fit from CdA 0.25: CdA alone → 0.320 (true 0.32); CdA+Crr → 0.315 / 0.0053 (true 0.005; correlation
   −0.9999 on that narrow speed range). `sample_ride.fit`'s power isn't physically consistent – fits there are
   meaningless (VE RMS 20–40 m).
+* `AeroParams.power_scale` (k): η·k·P in the balance. `PowerMeterCalibrator(ClimbCriteria(...)).run(inp, params)`
+  → `PowerCalibration` (`climbs` table, `factor` = mean, `se` = std/√n of the `ok` climbs). Climbs: ascents of
+  the 15 s-smoothed elevation (valley→top, 2 m hysteresis), flat ends trimmed (gradient over ±25 m < min), then
+  the longest stretch averaging ≥ min grade (max-width ramp on h − g·d); rejected if too short, too fast, too
+  windy (mean 10 m wind), a stop (< 1 m/s) or mean power < 20 W. factor = [Σ(P_aero+P_roll+P_brake) + ΔKE +
+  m·g·Δh (measured, ±3 s mean)] / (η·T) ÷ mean raw meter power – independent of power_scale. Synthetic hilly ride
+  (meter 5 % low, 3 % noise, energy-exact simulator): 1.048 ± 0.006 (2 climbs; 150 m hill and 2 % drag
+  rejected); VE RMS 17.5 → 0.8 m with it applied; CdA ±12 % → factor ±1.4 % (gravity 88–98 % of the work).
 
 ### `streamlit_app.py` structure
 * `Settings` (dataclass) – sidebar values.
@@ -133,6 +141,10 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   `_fetch_weather`, Chung on the selected region using the braking result returned by
   `BrakeEnergySection.render()`. Fit: `ae_fix_<param>` checkboxes, *Fit* / *Undo fit* buttons whose callbacks
   write the `ae_*` inputs (`ae_fit_prev` for undo, `ae_fit_out` = summary shown under the buttons).
+  Power meter: sidebar `ae_power_scale` (0.5–2), section `power_calibration()` under the fit: thresholds
+  `ae_cal_len_m/_grade_pct/_speed_kmh/_wind_ms`, `ae_cal_scope` (ride/region), climbs in a `data_editor` with
+  *Use* ticks, mean ± SE, CdA ±10 % sensitivity, *Use … as multiplier* (callback reads `ae_pm_cal_factor`).
+  The multiplier also scales rider energy in the braking score and lap table (`BrakeEnergySection.power_scale`).
 * `WindArrows` – sidebar *Wind arrows* (`map_wind`): 8 arrows evenly along the region on the map (tile:
   `Scattermap` in lat/lon; tile-free: metres/km via `meta.xy_unit_m`), pointing where the 10 m wind blows
   **to**, wind at the time each point was passed (`AeroSection.weather()`, same source as Chung, cached),

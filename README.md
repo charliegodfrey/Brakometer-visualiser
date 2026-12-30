@@ -112,6 +112,17 @@ least squares (minimum RMS of VE − measured elevation) and written into the si
 previous values. The table gives ±1σ (optimistic – VE errors are correlated in time), and warns when a value
 stops at its limit or two values trade off (CdA and Crr do on rides with little speed variation).
 
+**Power-meter calibration.** Sidebar *Power meter ×* multiplies the meter's readings (true power = × reading)
+in the Chung analysis and the braking score; type it in, or let the app work it out from steep climbs. Under
+*Power-meter calibration on climbs* it finds every climb longer than 200 m, steeper than 3 % on average, slower
+than 30 km/h on average and with less than 10 m/s of 10 m wind (all adjustable; whole ride or only the selected
+region), with no stops. On each it compares the crank power the model needs – gravity (from the measured
+elevation), drag, rolling, braking and speed change, ÷ η, with your CdA and Crr – with the meter's average:
+factor = model ÷ meter. The factors of the ticked climbs are averaged, with the standard error of the mean
+(std/√n); **Use … as multiplier** puts it in the sidebar. *Gravity (%)* shows how much of the work went into
+height – the higher, the less the result depends on CdA, and *CdA ±10 %* shows how much it does. The
+multiplier and the thresholds are saved in the parameters file.
+
 Wind, temperature, humidity and pressure come from Open-Meteo for the ride's time and mean position (rounded
 to ~1 km before sending); choose *Manual* to enter them yourself, e.g. offline. Braking power from the disc
 model is taken out of the balance – the dashed line shows the result without it.
