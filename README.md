@@ -7,13 +7,14 @@
   lags the braking track by ~30 s) with speed-dependent cooling to recover Q_brake(t)
 * `aero.py` – aerodynamic drag by Chung's virtual-elevation method, with wind and air density from Open-Meteo
   and the braking losses from `brakeheat`
+* `terrain.py` – elevation along the GPS track from an open terrain model (EU-DEM / SRTM / Copernicus)
 * `garmin_api.py` – `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file
 * `ride_temperatures.ipynb` – the same in Jupyter (`ride.explore()`)
 * `sample_ride.fit` – synthetic ride to try it on
 
 ```bash
-pip install -r requirements.txt
-streamlit run streamlit_app.py
+uv sync            # or: pip install .   (dependencies are in pyproject.toml)
+py -m streamlit run streamlit_app.py
 ```
 
 **Zooming in the app:** drag across the first chart (the braking-energy chart, or the temperature plot when braking is off), or box/lasso-select points on the map –
@@ -65,6 +66,22 @@ whenever the disc sensor is falling no faster than *Settled if falling ≤* (def
 ambient measurement (a dot on the braking chart), and a smooth curve through the dots is the ambient used.
 A lower threshold gives fewer, more accurate points (a disc still cooling at 0.5 °C/min is a little above
 air temperature). With no settled stretches the constant is used.
+
+## Elevation from a terrain model
+
+Tick **Elevation from terrain model** under *1 · Ride* to replace the altimeter in the FIT file(s) with the
+elevation of an open digital elevation model along your GPS track – everywhere: charts, virtual elevation,
+climb calibration and air density. Choose the model:
+
+* **EU-DEM 25 m** (SRTM 30 m outside Europe) from OpenTopoData – the most detailed; the free service allows
+  one request of 100 points a second (the route is sampled every 25 m, so ~1 s per 2.5 km) and 1000 a day.
+* **SRTM 30 m** from OpenTopoData.
+* **Copernicus GLO-90** from Open-Meteo – quick, but 90 m cells give a stepped profile.
+
+The profile is smoothed over 50 m and cached per ride. The sidebar shows how far it is from the FIT
+altitude. This sends the route's GPS points to the chosen service. Terrain models are surface models:
+bridges, cuttings, tunnels and tree cover can appear as bumps or dips, so a good barometric altimeter is often
+better over short distances – the terrain model doesn't drift with the weather, though.
 
 ## Temperatures from a second FIT file
 

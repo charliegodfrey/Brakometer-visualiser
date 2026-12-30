@@ -29,10 +29,11 @@ PT100 / TMP007 ──► ESP32 ──BLE notify 1 Hz──► Connect IQ data fi
 | `laps.py` | `LapDetector` (passes through a start/finish point), `lap_table` (per-lap rider/brake energy, powers, braking score), `rider_energy_kJ` |
 | `streamlit_app.py` | Streamlit app built on `Ride` (+ `BrakeEnergySection` using `brakeheat`) |
 | `map_hover_link.js` | Browser-side chart → map hover marker, and keeps chart zoom across reruns (mounted by `MapHoverLink`) |
+| `terrain.py` | `TerrainElevation(source)`: DEM elevation along the GPS track (OpenTopoData EU-DEM 25 m/SRTM 30 m, Open-Meteo GLO-90) |
 | `garmin_api.py` | `GarminPersonalAPI`: Personal API key → token → activity list → original FIT file |
 | `ride_temperatures.ipynb` | Jupyter version (`ride.explore()` with ipywidgets) |
 | `sample_ride.fit` | **Synthetic** ride (known physics, no personal data) for testing |
-| `requirements.txt`, `README.md` | |
+| `pyproject.toml` (+ `uv.lock`), `README.md` | dependencies live in pyproject (there's no requirements.txt) |
 
 Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often isn't on PATH here).
 
@@ -200,6 +201,15 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   double-click any other way: a redrawn chart has no selection, so `on_select` never fires.
 * Component JS is registered once per server (`st.cache_resource`): **restart the server** after editing
   `map_hover_link.js`.
+* Terrain elevation (`elevation_section`, after loading, both one- and two-file): sidebar `elev_dem` tick +
+  `elev_source` (`terrain.SOURCES`, default `"eudem25m,srtm30m"` = OpenTopoData with SRTM fallback outside
+  Europe), cached `_terrain(lat, lon, source)`; replaces `ride.df["altitude"]` (device value kept as
+  `altitude_device`), so everything downstream uses it; errors → warning and the FIT altitude. Parameters file
+  group `elevation`. `TerrainElevation.profile`: samples the track every 25 m of GPS distance, 100 points per
+  request (OpenTopoData POST, ≥ 1.05 s apart, retries on 429; Open-Meteo GET), 50 m moving average,
+  interpolated back by distance. Open-Meteo returns whole metres from the nearest 90 m cell (stepped).
+  **Sends the full-precision route to the service** – only when ticked (default off). `sample_ride.fit`'s
+  elevation is invented, so it disagrees with the terrain (+89 m mean, VE RMS 20 → 144 m) – don't judge by it.
 * `RideTempApp` – one method per page section; selection handlers `on_trace_select` / `on_map_select`.
 
 Streamlit gotchas used deliberately:

@@ -24,6 +24,7 @@ from aero import (FIT_PARAMS, AeroParams, ChungAnalysis, ChungInputs, ChungResul
                   PowerMeterCalibrator, Weather)
 from brakeheat import MATERIALS, AmbientFromDisc, BrakeHeatEstimator, BrakeHeatResult, Cooling, DiscModel, InverseSettings
 from laps import LapDetector, lap_table, rider_energy_kJ
+from terrain import SOURCES as DEM_SOURCES, TerrainElevation
 from garmin_api import GarminAPIError, GarminPersonalAPI, find_saved_key
 from ridetemp import DISC_COLOUR, POWER_COLOUR, SPEED_COLOUR, Ride, estimate_clock_offset, read_fit
 
@@ -1399,6 +1400,7 @@ class ParameterFile:
                            "temp_file_max_gap_s": ("temp_max_gap_s", 5.0)},
             "sensor_offsets": {"disc_C": ("disc_off", 0.0), "ambient_C": ("amb_off", 0.0)},
             "rider": {"mass_kg": ("mass_kg", 85.0)},
+            "elevation": {"terrain_model": ("elev_dem", False), "source": ("elev_source", next(iter(DEM_SOURCES)))},
             "disc_model": {k: (bh.P + k, v) for k, v in bh.DEFAULTS.items()},
             "aero": {k: (ae.P + k, v) for k, v in ae.DEFAULTS.items()},
             "aero_fit_fixed": {k: (ae.P + "fix_" + k, v) for k, v in ae.FIT_FIXED_DEFAULT.items()},
@@ -1505,6 +1507,7 @@ class RideTempApp:
         self.brake_res: BrakeHeatResult | None = None
         self.brake_err: str | None = None
         self.temp_name: str | None = None              # second FIT file the temperatures came from
+        self.elev_name: str | None = None              # terrain model the elevation came from (None = device)
 
     # ------------------------------------------------------------------ data
     @staticmethod
@@ -1528,6 +1531,47 @@ class RideTempApp:
     @st.cache_data(show_spinner="Lining up the two recordings…")
     def _clock_offset(data: bytes, tdata: bytes) -> tuple[float, float]:
         return estimate_clock_offset(read_fit(data), read_fit(tdata))
+
+    @staticmethod
+    @st.cache_data(show_spinner="Fetching terrain elevation along the route…", max_entries=16)
+    def _terrain(lat: np.ndarray, lon: np.ndarray, source: str) -> np.ndarray:
+        return TerrainElevation(source).profile(lat, lon)
+
+    def elevation_section(self):
+        """Optional: replace the device's altitude with a terrain model's elevation along the GPS track."""
+        sb, ss, r = st.sidebar, st.session_state, self.ride
+        ss.setdefault("elev_dem", False)
+        ss.setdefault("elev_source", next(iter(DEM_SOURCES)))
+        if ss["elev_source"] not in DEM_SOURCES:
+            ss["elev_source"] = next(iter(DEM_SOURCES))
+        on = sb.checkbox("Elevation from terrain model", key="elev_dem", disabled=not r.has_gps,
+                         help="Use an open digital elevation model along the GPS track instead of the "
+                              "altimeter in the FIT file(s). Used everywhere: charts, virtual elevation, climbs "
+                              "and air density. Sends the route's GPS points to the chosen service "
+                              "(OpenTopoData or Open-Meteo).")
+        if not (on and r.has_gps):
+            return
+        sb.selectbox("Terrain model", list(DEM_SOURCES), format_func=DEM_SOURCES.get, key="elev_source",
+                     help="EU-DEM 25 m is the most detailed in Europe (interpolated; ~1 s per 2.5 km of route "
+                          "because of the free service's rate limit). Copernicus 90 m is quick but stepped.")
+        d = r.df
+        try:
+            h = self._terrain(d["lat"].to_numpy(float), d["lon"].to_numpy(float), ss["elev_source"])
+        except Exception as e:
+            sb.warning(f"Terrain elevation unavailable ({e}) – using the FIT file's altitude.")
+            return
+        h = pd.Series(h, index=d.index).interpolate(limit_area="inside")   # across GPS dropouts
+        if h.notna().sum() < 2:
+            sb.warning("The terrain model has no data here – using the FIT file's altitude.")
+            return
+        dev = d["altitude"].copy()
+        d["altitude_device"] = dev
+        d["altitude"] = h
+        self.elev_name = DEM_SOURCES[ss["elev_source"]].split(" · ")[0]
+        diff = (h - dev).dropna()
+        sb.caption(f"Terrain elevation {h.min():.0f}–{h.max():.0f} m"
+                   + (f"; FIT altitude differs by {diff.mean():+.1f} m on average (± {diff.std():.1f} m)."
+                      if len(diff) else " (the FIT file has no altitude)."))
 
     @staticmethod
     def _use_offset(value: float):
@@ -1610,6 +1654,7 @@ class RideTempApp:
                 st.sidebar.caption(f"Temperatures matched on {matched:.0%} of the GPS records.")
         else:
             self.ride = self._load(data, name, disc, amb)
+        self.elevation_section()
         self.region = Region(self.ride)
         return True
 
@@ -1862,7 +1907,8 @@ class RideTempApp:
         self.settings_section()
         st.caption(f"**{self.ride.name}** · disc field: `{self.ride.disc_field}` · "
                    f"ambient field: `{self.ride.amb_field}`"
-                   + (f" · temperatures from **{self.temp_name}**, synced by timestamp" if self.temp_name else ""))
+                   + (f" · temperatures from **{self.temp_name}**, synced by timestamp" if self.temp_name else "")
+                   + (f" · elevation from **{self.elev_name}**" if self.elev_name else ""))
         self.region_section()
         s = self.settings
         if s.show_map and self.ride.has_gps and s.map_side:
