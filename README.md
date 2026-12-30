@@ -132,10 +132,11 @@ CdA and Crr trade off against each other, so:
 
 * **Estimate lag** first: barometric altimeters report hills several seconds late, which biases both.
 * **Centre and ±** under each value (e.g. CdA 0.40 ± 0.18) limit the fit. Use them as *hard limits*, or as an
-  *expected value ± 1σ* that the fit leaves only as far as the data justifies (e.g. Crr from a tyre test).
-* **Elevation change per stretch** (default) fits changes over about a minute instead of the whole elevation
-  trace, whose slow drift either value can imitate. A trustworthy result hardly changes between 30 and 90 s.
-* **Leave out braking** checks CdA and Crr without relying on the fudge factor.
+  *expected value ± 1σ* (per stretch only) that the fit leaves only as far as the data justifies (e.g. Crr from a tyre test).
+* **Fit to**: the *whole elevation trace* (default), or the *elevation change per stretch* of about a minute.
+  The whole trace drifts slowly, and either value can imitate that; per stretch avoids it. A trustworthy
+  per-stretch result hardly changes between 30 and 90 s.
+* **Leave out braking** (per stretch only) checks CdA and Crr without relying on the fudge factor.
 * The **trade-off table** shows the best CdA for each Crr. If the fit error hardly changes, fix Crr.
 * On the road, ride some laps slowly (15–20 km/h) and some fast, without braking.
 

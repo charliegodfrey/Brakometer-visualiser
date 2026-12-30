@@ -108,7 +108,7 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   bounds `FIT_PARAMS` = the app's input ranges) on VE − altitude; `front_share` is fitted as its reciprocal
   (linear in VE); drops `front_share` without braking data and `eta` without power. Returns `ChungFit` (params,
   se from the Jacobian – optimistic, residuals correlated –, corr, before/after, at_bound).
-* `fit` defaults to `method="segments"`: error in the elevation *change* over 60 s stretches (quarter-length
+* `ChungAnalysis.fit` defaults to `method="segments"` (**the app defaults to `"elevation"`**, owner's choice): error in the elevation *change* over 60 s stretches (quarter-length
   steps, residuals ÷ √overlap; se from the scatter between stretches, realistic) instead of VE itself
   (`"elevation"`, the bounds/se description above), whose slow drift CdA and Crr imitate equally well. `bounds`
   {name: (lo, hi)}; `prior` {name: (expected, σ)} (segments only, weighed against the scatter of a stretch);

@@ -881,7 +881,7 @@ class AeroSection:
                 "cal_len_m": 300.0, "cal_grade_pct": 9.5, "cal_speed_kmh": 30.0, "cal_wind_ms": 10.0,
                 "cal_scope": "ride",
                 "alt_lag": 0.0,                    # s, altimeter behind the road
-                "fit_method": "segments", "seg_s": 60, "skip_brake": False, "range_mode": "limits",
+                "fit_method": "elevation", "seg_s": 60, "skip_brake": False, "range_mode": "limits",
                 "source": "auto", "temp_from": "sensor",
                 "m_wind": 3.0, "m_dir": 270.0, "m_temp": 10.0, "m_rh": 75.0, "m_p": 1013.25}
     POWER_SCALE_RANGE = (0.5, 2.0)
@@ -1190,11 +1190,12 @@ class AeroSection:
         st.markdown("**Least-squares fit** – tick the values you know; *Fit* finds the rest from the selected "
                     "region, within the range you give, and puts them in the sidebar.")
         c = st.columns([3, 2, 2, 3])
-        c[0].radio("Fit to", ["segments", "elevation"], key=P + "fit_method",
+        c[0].radio("Fit to", ["elevation", "segments"], key=P + "fit_method",
                    format_func={"segments": "Elevation change per stretch", "elevation": "Whole elevation trace"}.get,
-                   help="Per stretch (recommended): errors in power, wind and braking pile up in the virtual "
-                        "elevation over a ride, and CdA and Crr can both imitate that slow drift. Changes over "
-                        "short stretches don't have that problem. Whole trace: the earlier method.")
+                   help="Whole trace (default): minimises the RMS of VE − measured elevation. Errors in power, wind "
+                        "and braking pile up in it over a ride, and CdA and Crr can both imitate that slow drift. "
+                        "Per stretch: fits changes over short stretches, which separates CdA from Crr better and "
+                        "allows expected values and leaving out braking.")
         seg = self._get("fit_method") == "segments"
         c[1].number_input("Stretch length (s)", 15, 600, step=15, key=P + "seg_s", disabled=not seg,
                           help="Around 60 s works well. Try 30 and 90 too: a trustworthy result hardly changes.")
