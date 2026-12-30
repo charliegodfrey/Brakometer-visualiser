@@ -77,7 +77,7 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
 * `AmbientFromDisc(max_fall_C_per_min=0.5)`: ambient from the disc itself – 1 s grid, Savitzky–Golay slope
   over 61 s, settled where −thr ≤ slope ≤ +0.05 °C/min (runs ≥ 20 s, not across gaps > 5 s); one point per
   60 s of settled run (mean temp); `curve()` = PCHIP through the points, flat outside. App: ambient mode
-  `"disc"` ("From settled disc", threshold `bh_amb_rate`, in the parameters file), dots on the braking chart,
+  `"disc"` (**default**, "From settled disc", threshold `bh_amb_rate`, in the parameters file), dots on the braking chart,
   falls back to the constant with no points. Synthetic ride, ambient drifting 10→13 °C: curve error median
   0.02 K, max 0.11 K; sample ride 7 points, energy 60.4 vs 60.7 kJ with the ambient sensor.
 * `events()` compares disc energy with the drop in ½mv² + mgh to the lowest point in the event
@@ -113,6 +113,7 @@ Run: `py -m streamlit run streamlit_app.py` (the bare `streamlit` command often 
   the longest stretch averaging ≥ min grade (max-width ramp on h − g·d); rejected if too short, too fast, too
   windy (mean 10 m wind), a stop (< 1 m/s) or mean power < 20 W. factor = [Σ(P_aero+P_roll+P_brake) + ΔKE +
   m·g·Δh (measured, ±3 s mean)] / (η·T) ÷ mean raw meter power – independent of power_scale. Synthetic hilly ride
+  Defaults (owner's choice): > 300 m, > 9.5 %, < 30 km/h, < 10 m/s. With the earlier 200 m / 3 %: synthetic hilly ride
   (meter 5 % low, 3 % noise, energy-exact simulator): 1.048 ± 0.006 (2 climbs; 150 m hill and 2 % drag
   rejected); VE RMS 17.5 → 0.8 m with it applied; CdA ±12 % → factor ±1.4 % (gravity 88–98 % of the work).
 

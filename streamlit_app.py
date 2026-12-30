@@ -354,7 +354,7 @@ class BrakeEnergySection:
         "n_spokes": D.n_spokes, "spoke_length_mm": D.spoke_length_mm, "spoke_width_mm": D.spoke_width_mm,
         "thickness_mm": D.thickness_mm, "sensor_mm": D.sensor_mm, "sensor_tau_s": D.sensor_tau_s,
         "h_still": D.cooling.h_still, "h_30": D.cooling.h_30, "exponent": D.cooling.exponent,
-        "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "sensor", "amb_const": 15.0,   # amb_const: per ride
+        "smoothing": InverseSettings().smoothing, "constrain": True, "amb_mode": "disc", "amb_const": 15.0,   # amb_const: per ride
         "amb_rate": 0.5,                          # "From settled disc": max fall rate (°C/min) counted as settled
         "threshold_W": 30.0,
         # calibration: ticked = fixed (not iterated)
@@ -872,7 +872,7 @@ class AeroSection:
     D = AeroParams()
     DEFAULTS = {"cda": D.cda, "crr": D.crr, "eta": D.eta, "inertia_kg": D.inertia_kg,
                 "wind_factor": D.wind_factor, "front_share": D.front_share, "power_scale": D.power_scale,
-                "cal_len_m": 200.0, "cal_grade_pct": 3.0, "cal_speed_kmh": 30.0, "cal_wind_ms": 10.0,
+                "cal_len_m": 300.0, "cal_grade_pct": 9.5, "cal_speed_kmh": 30.0, "cal_wind_ms": 10.0,
                 "cal_scope": "ride",
                 "source": "auto", "temp_from": "sensor",
                 "m_wind": 3.0, "m_dir": 270.0, "m_temp": 10.0, "m_rh": 75.0, "m_p": 1013.25}

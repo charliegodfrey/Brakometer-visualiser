@@ -427,8 +427,8 @@ class ChungFit:
 class ClimbCriteria:
     """What counts as a climb fit for calibrating the power meter. On a steep, slow climb most of the work
     goes into height, which the altimeter measures directly, so the factor hardly depends on CdA/Crr."""
-    min_length_m: float = 200.0
-    min_grade: float = 0.03           # average gradient (0.03 = 3 %)
+    min_length_m: float = 300.0
+    min_grade: float = 0.095          # average gradient (0.095 = 9.5 %)
     max_speed_kmh: float = 30.0       # average speed
     max_wind_ms: float = 10.0         # mean 10 m wind speed (weather data, before the wind factor)
     min_speed_ms: float = 1.0         # slower than this anywhere = a stop on the climb → rejected

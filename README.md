@@ -60,7 +60,8 @@ squares; braking heat is forced to zero whenever the bike is stationary.
 4. Read off energies per region and per braking event. *Disc / (ΔKE+ΔPE)* should be roughly 0.6–0.8 for
    a front disc on a hard stop. Peak powers are smeared by the lag; energies are reliable.
 
-**Ambient** (under *Inversion & ambient*): the ambient sensor, a constant, or **From settled disc** –
+**Ambient** (under *Inversion & ambient*): **From settled disc** (default), the ambient sensor or a constant.
+**From settled disc**:
 whenever the disc sensor is falling no faster than *Settled if falling ≤* (default 0.5 °C/min, slope over
 61 s) and isn't rising, the disc is taken to be at air temperature. Each minute of settled time gives one
 ambient measurement (a dot on the braking chart), and a smooth curve through the dots is the ambient used.
@@ -131,7 +132,7 @@ stops at its limit or two values trade off (CdA and Crr do on rides with little 
 
 **Power-meter calibration.** Sidebar *Power meter ×* multiplies the meter's readings (true power = × reading)
 in the Chung analysis and the braking score; type it in, or let the app work it out from steep climbs. Under
-*Power-meter calibration on climbs* it finds every climb longer than 200 m, steeper than 3 % on average, slower
+*Power-meter calibration on climbs* it finds every climb longer than 300 m, steeper than 9.5 % on average, slower
 than 30 km/h on average and with less than 10 m/s of 10 m wind (all adjustable; whole ride or only the selected
 region), with no stops. On each it compares the crank power the model needs – gravity (from the measured
 elevation), drag, rolling, braking and speed change, ÷ η, with your CdA and Crr – with the meter's average:
